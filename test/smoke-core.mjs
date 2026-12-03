@@ -88,7 +88,7 @@ import {
   splitCommand,
 } from '../lib/learn.js';
 import { Mind, mediaTag } from '../lib/mind.js';
-import { mergePolicyMode, resolveAgentPolicy, sessionAllowlistOff, sessionOverrideOf } from '../lib/agent/policy.js';
+import { detectMention, mergePolicyMode, resolveAgentPolicy, sessionAllowlistOff, sessionOverrideOf, shouldWake } from '../lib/agent/policy.js';
 import {
   canRead,
   describeReadScope,
@@ -300,20 +300,23 @@ t('自送闸：只对 hub 自己发过的内容判回声，不误杀用户重复
   const haha2 = { ...haha, message_id: 2 };
   assert.equal(g.check({ linkId: 'A', direction: 'upstream', event: haha2 }).action, 'allow');
 
-  // hub 从下游收了一条并转发出去（登记出站账本），该内容经上游回流时判回声
   const relayed = {
     ...upstreamGroup,
+    user_id: upstreamGroup.self_id,
     message_id: 3,
     raw_message: '转发我',
     message: [{ type: 'text', data: { text: '转发我' } }],
   };
-  assert.equal(g.check({ linkId: 'A', direction: 'downstream', event: relayed }).action, 'allow');
   g.noteSent({ linkId: 'A', event: relayed });
-  const back = { ...relayed, message_id: 4 };
-  const r = g.check({ linkId: 'A', direction: 'upstream', event: back });
-  assert.equal(r.action, 'drop');
-  assert.equal(r.reason, 'echo:sent');
-  assert.deepEqual(g.stats, { droppedOrigin: 0, droppedHop: 0, droppedDuplicate: 0, droppedSent: 1, allowed: 3 });
+  const other = { ...relayed, message_id: 4, user_id: upstreamGroup.user_id };
+  assert.equal(g.check({ linkId: 'A', direction: 'upstream', event: other }).action, 'allow');
+  assert.equal(g.check({ linkId: 'A', direction: 'upstream', event: { ...relayed, group_id: 12345 } }).action, 'allow');
+  assert.equal(g.check({ linkId: 'A', direction: 'upstream', event: relayed }).reason, 'echo:sent');
+
+  const fallback = new LoopGuard();
+  fallback.noteSent({ linkId: 'A', event: { ...relayed, message_id: undefined } });
+  assert.equal(fallback.check({ linkId: 'A', direction: 'upstream', event: other }).action, 'allow');
+  assert.equal(fallback.check({ linkId: 'A', direction: 'upstream', event: relayed }).reason, 'echo:sent');
 });
 
 t('不同链路/不同内容互不影响', () => {
@@ -791,6 +794,13 @@ t('官方长 id 投下游要换成数字，下游回过来再换回原串（m721
   // 协议端的数字 id：原样给，不造新号。
   assert.equal(ids.toDownstream(122), 122);
   assert.equal(ids.toDownstream('122'), 122);
+  assert.equal(ids.toDownstream(-1935986436), -1935986436);
+  const negativeAlias = ids.toDownstream(-1935986436, { fresh: true });
+  const anotherAlias = ids.toDownstream(-1935986436, { fresh: true });
+  assert.notEqual(negativeAlias, -1935986436);
+  assert.notEqual(negativeAlias, anotherAlias);
+  assert.equal(ids.toUpstream(negativeAlias), -1935986436);
+  assert.equal(ids.toUpstream(-1935986436), -1935986436);
 
   // 官方那种长串：换成数字，同一串每次都同一个号。
   const num = ids.toDownstream('ROBOT1.0_abc');
@@ -812,10 +822,76 @@ t('官方长 id 投下游要换成数字，下游回过来再换回原串（m721
   assert.notEqual(a, b, 'fresh 每次都要新号');
   assert.equal(ids.toUpstream(a), 'ROBOT1.0_ghi', '但换回去还是要认得');
 
+  const overlap = new MessageIdMap({ base: 600000000 });
+  const opaque = overlap.toDownstream('qq-opaque');
+  const originalInt = overlap.toDownstream(opaque);
+  assert.notEqual(originalInt, opaque, '不能把已占用的别名还给另一条数字消息');
+  assert.equal(overlap.toUpstream(opaque), 'qq-opaque');
+  assert.equal(overlap.toUpstream(originalInt), opaque);
+  const cq = { message: `\n[CQ:reply,id=${opaque},other=a&#44;b][CQ:face,id=76]  ` };
+  overlap.unmapParams(cq);
+  assert.equal(cq.message, '\n[CQ:reply,id=qq-opaque,other=a&#44;b][CQ:face,id=76]  ');
+
   // 上限：淘汰最旧的，别把内存撑爆。
   const small = new MessageIdMap({ limit: 3 });
   for (let i = 0; i < 10; i += 1) small.toDownstream(`ROBOT1.0_${i}`);
   assert.equal(small.size, 3);
+});
+
+t('戳一戳按实际目标判定：两种通知形状、私聊 group_id 哨兵、自戳不醒', () => {
+  const policy = resolveAgentPolicy({ wakeOnNotice: true });
+  const poke = { post_type: 'notice', notice_type: 'notify', sub_type: 'poke', self_id: 10001, user_id: 20002, target_id: 10001, group_id: 55555 };
+  const text = (event) => describeEvent(event);
+  const wake = (event, p = policy) => shouldWake({
+    policy: p, event, entry: { text: text(event), sessionKey: sessionKey(event) }, mentions: detectMention(event, { selfId: 10001 }),
+  });
+  for (const form of [poke, { ...poke, notice_type: 'poke', sub_type: undefined }]) {
+    assert.equal(text(form), '用户20002 戳了 用户10001（群 55555）');
+    assert.deepEqual(wake(form), { wake: true, reason: 'mentioned:poke' });
+    assert.equal(wake({ ...form, target_id: 33333 }).wake, false);
+    assert.equal(wake({ ...form, target_id: 0 }).wake, false);
+    assert.equal(wake(form, resolveAgentPolicy({})).wake, false);
+  }
+  for (const group_id of [0, '0', '', undefined]) {
+    const privatePoke = { ...poke, group_id };
+    assert.equal(sessionKey(privatePoke), 'private:20002');
+    assert.equal(text(privatePoke), '用户20002 戳了 用户10001');
+    assert.equal(wake(privatePoke).reason, 'mentioned:poke');
+    assert.equal(wake({ ...privatePoke, target_id: 40004 }).wake, false);
+    const outbound = { ...privatePoke, user_id: 10001, target_id: 20002 };
+    assert.equal(sessionKey(outbound), 'private:20002');
+    assert.equal(wake(outbound).reason, 'self');
+  }
+  assert.deepEqual(detectMention({ ...poke, notice_type: 'honor' }, { selfId: 10001 }), []);
+});
+
+t('请求摘要区分好友、加群、群邀请，附言仅显示一行', () => {
+  const base = { post_type: 'request', user_id: 20002 };
+  assert.equal(describeEvent({ ...base, request_type: 'friend', comment: '你好\n请通过' }), '用户20002 申请加为好友（附言：你好 请通过）');
+  assert.equal(describeEvent({ ...base, request_type: 'group', sub_type: 'invite', group_id: 55555 }), '用户20002 邀请我加入群 55555');
+  assert.equal(describeEvent({ ...base, request_type: 'group', sub_type: 'add', group_id: 55555 }), '用户20002 申请加入群 55555');
+});
+
+t('消息号取回原消息；时间线条目号仍可精确取回应或撤回通知', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'doh-notice-'));
+  const recall = new RecallStore({ dir, linkId: 'up:test', log: () => {} });
+  const timeline = new Timeline({ onRecord: (row) => recall.append(row) });
+  const reopened = new RecallStore({ dir, linkId: 'up:test', log: () => {} });
+  try {
+    const common = { message_id: -51, group_id: 55555, user_id: 20002 };
+    const record = (event) => timeline.record({ direction: 'upstream-in', linkId: 'up:test', event });
+    const message = record({ ...common, post_type: 'message', message_type: 'group', message: [] });
+    const reaction = record({ ...common, post_type: 'notice', notice_type: 'group_msg_emoji_like', likes: [{ emoji_id: '76', count: 1 }] });
+    const withdrawal = record({ ...common, post_type: 'notice', notice_type: 'group_recall' });
+    assert.equal(timeline.byId(-51)?.id, message.id);
+    assert.equal(timeline.byId(reaction.id)?.id, reaction.id);
+    assert.equal((await reopened.rawOf(-51)).raw?.id, message.id);
+    assert.equal((await reopened.rawOf(withdrawal.id)).raw?.kind, 'notice');
+  } finally {
+    reopened.close();
+    recall.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 t('下游响应形状：只回协议字段，status/retcode 原样透传', () => {
@@ -4630,28 +4706,25 @@ t('当前说话人排第一：卡片上限截掉别人也不能截掉他（m7821
 t('私聊里的自送闸：自己发出去的那条回流也要认出来（m78216 自查）', () => {
   const g = new LoopGuard();
   const linkId = 'up:test';
-  // hub 自己发出去的私聊：账本里只有自己的 user_id，对方在 group_id 上。
   const sent = {
     post_type: 'message',
     message_type: 'private',
+    message_id: 77,
     self_id: 30001,
     user_id: 30001,
-    group_id: 10001,
+    target_id: 10001,
     raw_message: '晚上好',
     message: [{ type: 'text', data: { text: '晚上好' } }],
   };
   g.noteSent({ linkId, event: sent });
-  // 对方端把它送回来时，对方在 user_id、自己在 target_id。
-  const back = { ...sent, message_id: 77, user_id: 10001, target_id: 30001 };
+  const back = { ...sent, user_id: 10001, target_id: 30001 };
   assert.equal(g.check({ linkId, direction: 'upstream', event: back }).reason, 'echo:sent');
-  // 对方真的发了一句一模一样的话：不该被当回声。
+  assert.equal(g.check({ linkId, direction: 'upstream', event: { ...back, message_id: 78 } }).action, 'allow');
+
   const g2 = new LoopGuard();
-  g2.noteSent({ linkId, event: { ...sent, message_id: 41 } });
-  // 对方配上自己的句子（群里上下文不一样）。
-  const theirs = { ...sent, message_id: 78, user_id: 10001, target_id: 30001, raw_message: '你好呀', message: [{ type: 'text', data: { text: '你好呀' } }] };
-  delete theirs.group_id;
-  const verdict = g2.check({ linkId, direction: 'upstream', event: theirs });
-  assert.equal(verdict.action, 'allow', '对方说一句一样的话也是真实发言');
+  g2.noteSent({ linkId, event: { ...sent, message_id: undefined } });
+  assert.equal(g2.check({ linkId, direction: 'upstream', event: back }).action, 'allow', '没有编号且看不出是自己，不能误杀对方同文');
+  assert.equal(g2.check({ linkId, direction: 'upstream', event: sent }).reason, 'echo:sent');
 });
 
 

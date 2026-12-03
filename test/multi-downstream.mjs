@@ -25,6 +25,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { Hub } from '../lib/hub.js';
 import { useWs } from '../lib/link.js';
 import { normalizeDownstreamType, normalizeTargets } from '../lib/index.js';
+import { isTriggerEntry } from '../lib/turns.js';
 
 const results = [];
 function check(name, ok, detail) {
@@ -80,7 +81,16 @@ upServer.on('connection', (ws) => {
       const frame = JSON.parse(raw.toString('utf8'));
       if (frame.post_type) return;
       upActions.push(frame);
-      ws.send(JSON.stringify({ status: 'ok', retcode: 0, data: {}, echo: frame.echo ?? null }));
+      const id = frame.params?.message_id;
+      let body = { status: 'ok', retcode: 0, data: {} };
+      if (frame.action === 'get_msg' && id !== 'ROBOT1.0_notice_upstream_hit') {
+        body = { status: 'failed', retcode: 1404, msg: '消息不存在' };
+      } else if (frame.action === 'get_msg' && id === 'ROBOT1.0_notice_upstream_hit') {
+        body.data = { message_id: id, real_id: id, raw_message: '上游原文' };
+      } else if (frame.action === 'send_group_msg' && frame.params?.message === '只认出站编号') {
+        body.data = { message_id: 785 };
+      }
+      ws.send(JSON.stringify({ ...body, echo: frame.echo ?? null }));
     } catch {
       /* ignore */
     }
@@ -179,6 +189,118 @@ check('M5 timeline 里三条 downstream-out 各记一笔',
   hub.timeline.recent(50, { direction: 'downstream-out' }).filter((e) => e.refs?.upstreamMessageId === 777).length === 3,
   hub.timeline.recent(50, { direction: 'downstream-out' }).map((e) => e.linkId));
 
+// ---------------------------------------------------------------- 通知与原消息用同一条链路的消息号
+hub.config.virtualizeMessageId = true;
+const opaque = 'ROBOT1.0_notice_fallback';
+const noticeBase = { post_type: 'notice', time: event.time, self_id: event.self_id, group_id: event.group_id, user_id: event.user_id };
+const like = { ...noticeBase, notice_type: 'group_msg_emoji_like', message_id: opaque, likes: [{ emoji_id: '76', count: 2 }], is_add: true, vendor_extension: '保留' };
+const messages = [
+  { ...event, message_id: opaque, raw_message: '通知引用的原文' },
+  { ...event, message_id: 'ROBOT1.0_notice_upstream_hit', raw_message: '另一条原文' },
+  { ...event, message_id: -1935986436, raw_message: '负消息号' },
+  { ...event, message_type: 'private', group_id: undefined, message_id: 'ROBOT1.0_private', raw_message: '私聊原文' },
+];
+for (const packet of [
+  ...messages,
+  like, { ...like, is_add: false },
+  { ...noticeBase, notice_type: 'group_recall', message_id: opaque, operator_id: 12345 },
+  { ...like, group_id: 66666 },
+  { ...like, message_id: -1935986436 },
+  { ...noticeBase, notice_type: 'friend_recall', group_id: '0', message_id: messages[3].message_id },
+  { ...noticeBase, notice_type: 'notify', sub_type: 'poke', target_id: event.self_id },
+]) hub.handleUpstreamEvent(packet);
+await waitFor('三条下游收到戳一戳（此前的消息与通知已经到达）', () =>
+  [a, b, d].every((down) => down.frames.some((f) => f.sub_type === 'poke')));
+const idFor = (down, label) => down.frames.find((f) => f.raw_message === label)?.message_id;
+const aliasIds = [a, b, d].map((down) => idFor(down, messages[0].raw_message));
+check('E1 表情增加、取消与撤回跟随各自下游的虚拟消息号，扩展字段不变',
+  aliasIds.every(Number.isSafeInteger) && new Set(aliasIds).size === 3 && [a, b, d].every((down, i) => {
+    const id = aliasIds[i];
+    const reactions = down.frames.filter((f) => f.notice_type === like.notice_type && f.message_id === id);
+    return reactions.length === 2 && reactions[0].is_add === true && reactions[1].is_add === false &&
+      reactions.every((f) => f.likes?.[0]?.emoji_id === '76' && f.likes?.[0]?.count === 2 && f.vendor_extension === '保留') &&
+      down.frames.some((f) => f.notice_type === 'group_recall' && f.message_id === id && f.operator_id === 12345) &&
+      down.frames.some((f) => f.notice_type === 'friend_recall' && f.message_id === idFor(down, messages[3].raw_message));
+  }), aliasIds);
+check('E2 找不到同会话原消息时保留原编号，fresh 给负数铸号，戳一戳目标不改写', [a, b, d].every((down) =>
+  down.frames.some((f) => f.group_id === 66666 && f.message_id === opaque) &&
+  Number.isSafeInteger(idFor(down, messages[2].raw_message)) && idFor(down, messages[2].raw_message) !== -1935986436 &&
+  down.frames.some((f) => f.notice_type === like.notice_type && f.message_id === idFor(down, messages[2].raw_message)) &&
+  down.frames.some((f) => f.sub_type === 'poke' && f.target_id === event.self_id && f.user_id === event.user_id)));
+
+const askA = async (action, message_id, echo) => {
+  const socket = [...a.server.clients][0];
+  socket.send(JSON.stringify({ action, params: { message_id }, echo }));
+  await waitFor(echo, () => a.frames.some((f) => f.echo === echo));
+  return a.frames.find((f) => f.echo === echo);
+};
+const fallback = await askA('get_msg', aliasIds[0], 'notice-get-fallback');
+const upstreamHitId = idFor(a, messages[1].raw_message);
+const upstreamHit = await askA('get_msg', upstreamHitId, 'notice-get-upstream');
+check('E3 get_msg 问上游用原串；虚拟世界回放和上游命中都回下游认得的号码',
+  fallback?.data?.message_id === aliasIds[0] && fallback?.data?.raw_message === messages[0].raw_message &&
+  upstreamHit?.data?.message_id === upstreamHitId && upstreamHit?.data?.real_id === upstreamHitId &&
+  upstreamHit?.data?.raw_message === '上游原文' &&
+  upActions.some((f) => f.echo && f.action === 'get_msg' && f.params?.message_id === opaque), { fallback, upstreamHit });
+
+const reply = { ...event, message_id: 779, raw_message: `[CQ:reply,id=${opaque}]接话`, message: [
+  { type: 'reply', data: { id: opaque } }, { type: 'text', data: { text: '接话' } },
+] };
+const otherGroupReply = { ...reply, group_id: 66666, message_id: 780 };
+const quoted = [];
+hub.hooks.onUpstreamEvent = (entry) => { if (entry.payload?.message_id === 779 || entry.payload?.message_id === 780) quoted.push(entry); };
+hub.handleUpstreamEvent(reply);
+hub.handleUpstreamEvent(otherGroupReply);
+await waitFor('两群的引用下发', () => [a, b, d].every((down) => down.frames.some((f) => f.group_id === 66666 && f.raw_message === reply.raw_message)));
+check('E5 回复的 CQ 与段数组使用各链路见过的别名；跨群找不到就不借号', [a, b, d].every((down, i) =>
+  down.frames.some((f) => f.group_id === 55555 && f.raw_message === `[CQ:reply,id=${aliasIds[i]}]接话` && String(f.message?.[0]?.data?.id) === String(aliasIds[i])) &&
+  down.frames.some((f) => f.group_id === 66666 && f.raw_message === reply.raw_message && f.message?.[0]?.data?.id === opaque)));
+check('E6 引用只取同群原消息，不取回应、撤回或别群原文',
+  hub.quoteOf(opaque, 'group:55555')?.text === '大家好' && hub.quoteOf(opaque, 'group:66666') === null &&
+  hub.quoteOf(aliasIds[0], 'group:55555') === null &&
+  quoted.length === 2 && !quoted[1].text.includes('大家好'), quoted.map((e) => e.text));
+const replySend = [...a.server.clients][0];
+replySend.send(JSON.stringify({ action: 'send_group_msg', echo: 'quote-reverse', params: { group_id: 55555, message: `[CQ:reply,id=${aliasIds[0]}]下游引用` } }));
+await waitFor('下游引用发到上游', () => a.frames.some((f) => f.echo === 'quote-reverse'));
+check('E7 下游发 CQ 引用时还原成上游编号',
+  upActions.some((f) => f.action === 'send_group_msg' && f.params?.message === `[CQ:reply,id=${opaque}]下游引用`));
+
+replySend.send(JSON.stringify({ action: 'send_group_msg', echo: 'sent-id', params: { group_id: 55555, message: '只认出站编号' } }));
+await waitFor('下游发送拿到上游回执', () => a.frames.some((f) => f.echo === 'sent-id'));
+const sameText = { ...event, raw_message: '只认出站编号', message: [{ type: 'text', data: { text: '只认出站编号' } }] };
+const identical = hub.handleUpstreamEvent({ ...sameText, message_id: 784 });
+const sentEcho = hub.handleUpstreamEvent({ ...sameText, message_id: 785, user_id: event.self_id });
+check('E8 同文群友照发，只拦回执编号对应的回声；下游真发送也能被同群引用',
+  identical.delivered === 3 && sentEcho.dropped === 'echo:sent' && hub.quoteOf(785, 'group:55555')?.text === '只认出站编号');
+
+const sent = { ...event, post_type: 'message_sent', message_id: 'ROBOT1.0_sent', font: undefined, user_id: event.self_id };
+const seenSent = [];
+hub.hooks.onUpstreamEvent = (entry, input) => seenSent.push({ entry, isSelf: input.isSelf });
+let classifyCalls = 0;
+hub.chatCommands = { classify: () => { classifyCalls += 1; } };
+const withheld = hub.handleUpstreamEvent(sent);
+hub.config.deliverMessageSent = true;
+const released = hub.handleUpstreamEvent(sent);
+await waitFor('显式启用后下游收到 message_sent', () => [a, b, d].every((down) => down.frames.some((f) => f.post_type === sent.post_type)));
+check('E4 message_sent 默认不下发；打开才广播，补齐协议字段，始终按自己的消息处理',
+  withheld.delivered === 0 && released.delivered === 3 && classifyCalls === 0 && seenSent.length === 2 &&
+  seenSent.every(({ entry, isSelf }) => entry.kind === 'group_message' && entry.sessionKey === 'group:55555' && isSelf && !isTriggerEntry(entry)) &&
+  [a, b, d].every((down) => down.frames.filter((f) => f.post_type === sent.post_type).length === 1 &&
+    down.frames.some((f) => f.post_type === sent.post_type && Number.isSafeInteger(f.message_id) && f.font === 0)));
+delete hub.hooks.onUpstreamEvent;
+hub.chatCommands = null;
+
+hub.config.virtualizeMessageId = false;
+const colliding = { ...event, message_id: aliasIds[0], raw_message: '真实数字撞上旧别名' };
+hub.handleUpstreamEvent(colliding);
+await waitFor('数字撞号的消息下发', () => [a, b, d].every((down) => idFor(down, colliding.raw_message) !== undefined));
+const collisionId = idFor(a, colliding.raw_message);
+const readColliding = await askA('get_msg', collisionId, 'collision-get');
+const readOpaqueAgain = await askA('get_msg', aliasIds[0], 'collision-old-get');
+check('E9 真实数字不占用旧别名：两条消息仍可分别回放',
+  Number.isSafeInteger(collisionId) && collisionId !== aliasIds[0] && readColliding?.data?.raw_message === colliding.raw_message &&
+  readOpaqueAgain?.data?.raw_message === messages[0].raw_message);
+
 // ---------------------------------------------------------------- 按 id 精确寻址
 a.frames.length = 0;
 d.frames.length = 0;
@@ -223,11 +345,15 @@ hub.stop();
 await sleep(200);
 
 const posted = [];
+let releaseProbePost;
+const probePostGate = new Promise((resolve) => { releaseProbePost = resolve; });
 const postServer = createServer((req, res) => {
   const chunks = [];
   req.on('data', (chunk) => chunks.push(chunk));
-  req.on('end', () => {
-    posted.push({ url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') });
+  req.on('end', async () => {
+    const body = Buffer.concat(chunks).toString('utf8');
+    posted.push({ url: req.url, headers: req.headers, body });
+    if (JSON.parse(body).raw_message === '探针队列原文') await probePostGate;
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end('{"ok":true}');
   });
@@ -237,8 +363,8 @@ const POST_PORT = postServer.address().port;
 
 const targets2 = normalizeTargets(JSON.stringify([
   { id: 'E', type: 'ws-listen', address: '127.0.0.1:0/onebot/v11/ws', nickname: 'listen-e' },
-  { id: 'G', type: 'http-api', address: '127.0.0.1:0/onebot/v11', nickname: 'api-g', accessToken: 'apitok' },
-  { id: 'F', type: 'http-post', address: `127.0.0.1:${POST_PORT}/events`, selfId: '30008000', nickname: 'post-f' },
+  { id: 'G', type: 'http-api', address: '127.0.0.1:0/onebot/v11', selfId: '30008000', downstreamId: 'http-bot', nickname: 'api-g', accessToken: 'apitok' },
+  { id: 'F', type: 'http-post', address: `127.0.0.1:${POST_PORT}/events`, selfId: '30008000', downstreamId: 'http-bot', nickname: 'post-f' },
 ]));
 check(
   'T1 类型别名都认：ws-reverse→ws-dial / ws→ws-listen / http→http-api / http_post→http-post',
@@ -330,6 +456,47 @@ check('T8 http-api 的请求/拒绝计数进状态',
   (hub2.downstreamLinks.find((l) => l.id === 'G')?.requests ?? 0) >= 1 &&
     (hub2.downstreamLinks.find((l) => l.id === 'G')?.rejected ?? 0) >= 1,
   hub2.downstreamLinks.find((l) => l.id === 'G'));
+
+// ---------------------------------------------------------------- 探针队列和配对的 HTTP 收发链路
+hub2.config.probe = { isolation: 'time', windowMs: 500 };
+const heldOriginalId = 'ROBOT1.0_http_held';
+const heldFrame = { ...event, message_id: heldOriginalId, raw_message: '探针队列原文', message: [{ type: 'text', data: { text: '探针队列原文' } }] };
+const heldReaction = { ...like, message_id: heldOriginalId };
+const heldRecall = { ...noticeBase, notice_type: 'group_recall', message_id: heldOriginalId };
+const probe = hub2.sendMessageToDownstream({ linkId: 'E', message_type: 'group', group_id: 55555, text: '打开探针窗口' });
+const holds = [heldFrame, heldReaction, heldRecall].map((frame) => hub2.handleUpstreamEvent(frame));
+const bypass = hub2.handleUpstreamEvent({ ...heldReaction, message_id: 888 });
+const postedFrames = () => posted.map((p) => JSON.parse(p.body));
+const origReached = await waitFor('队列原消息抵达 HTTP 但先扣住应答', () => postedFrames().some((f) => f.raw_message === heldFrame.raw_message));
+const postedAlias = postedFrames().find((f) => f.raw_message === heldFrame.raw_message)?.message_id;
+const bypassReached = await waitFor('未进探针队列的旧消息回应不等 HTTP 原消息', () =>
+  postedFrames().some((f) => f.notice_type === heldReaction.notice_type && f.message_id === 888));
+check('P1 探针只延迟等待中的原文及其通知，HTTP 原文应答前不投对应通知',
+  probe.delivered && holds.every((result) => result.held === true) && !bypass.held && origReached && bypassReached &&
+  Number.isSafeInteger(postedAlias) && !postedFrames().some((f) => f.post_type === 'notice' && f.message_id === postedAlias), holds);
+releaseProbePost();
+const probeDrained = await waitFor('探针队列里的撤回/回应依次投给 HTTP 和 WS', () =>
+  postedFrames().some((f) => f.notice_type === 'group_recall' && f.message_id === postedAlias) &&
+  inboundFrames.some((f) => f.notice_type === 'group_recall'));
+const wsAlias = idFor({ frames: inboundFrames }, heldFrame.raw_message);
+const kindsFor = (frames, id) => frames.filter((f) => f.message_id === id).map((f) => f.notice_type ?? f.post_type).join(',');
+check('P2 WS 和 HTTP 都按原文 → 回应 → 撤回下发，同一链路共用消息号', probeDrained &&
+  kindsFor(postedFrames(), postedAlias) === 'message,group_msg_emoji_like,group_recall' &&
+  kindsFor(inboundFrames, wsAlias) === 'message,group_msg_emoji_like,group_recall');
+
+const httpGet = async (account) => {
+  const res = await fetch(`${linkG.url}/get_msg`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-self-id': account, authorization: 'Bearer apitok' },
+    body: JSON.stringify({ message_id: postedAlias }),
+  });
+  return res.json();
+};
+const paired = await httpGet('30008000');
+const wrongAccount = await httpGet('30009000');
+check('P3 配对的 HTTP API 用原号问上游；上游无记录时回放 POST 原文，不借给别的账号',
+  paired?.data?.message_id === postedAlias && paired?.data?.raw_message === heldFrame.raw_message &&
+  wrongAccount.retcode === 1404 && upActions.some((f) => f.action === 'get_msg' && f.params.message_id === heldOriginalId) &&
+  upActions.some((f) => f.action === 'get_msg' && f.params.message_id === postedAlias), { paired, wrongAccount });
 
 // ---------------------------------------------------------------- T9 不写"对方账号" = 与上游相同
 // 用户要求：下游目标里不填账号时，默认与上游账号相同。这条在**配置解析**里可以断言（见
