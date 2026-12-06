@@ -167,6 +167,40 @@ t('SSE：先补缓冲再推新条目，关连接时退订并停心跳', () => {
   }
 });
 
+t('SSE 重连优先用最后收到的游标，缺口与换流水有明确事件', () => {
+  const bus = new LogBus({ limit: 50 });
+  for (let i = 1; i <= 62; i++) bus.push({ summary: `第 ${i} 行` });
+  const snapshot = fakeRes();
+  createLogRecentHandler(() => bus)({ url: LOG_RECENT_PATH }, snapshot);
+  const { streamId, rows } = JSON.parse(snapshot.body);
+  assert.equal(rows[0].seq, 13);
+  assert.equal(rows.at(-1).seq, 62);
+  assert.match(streamId, /^[a-f0-9-]{36}$/);
+  const handle = createLogStreamHandler(() => bus);
+  const sent = (res) => res.body.split('\n\n').filter((frame) => frame.startsWith('id: ') && !frame.includes('\nevent: '))
+    .map((frame) => JSON.parse(/^data: (.+)$/m.exec(frame)[1]).seq);
+  const resume = fakeRes();
+  handle({ url: `${LOG_STREAM_PATH}?after=1&stream=outdated`, headers: { 'last-event-id': `${streamId}:60` } }, resume);
+  assert.deepEqual(sent(resume), [61, 62]);
+  assert.ok(resume.body.includes(`id: ${streamId}:62`));
+  assert.doesNotMatch(resume.body, /event: (gap|reset)/);
+  resume.emit('close');
+  const gap = fakeRes();
+  handle({ url: `${LOG_STREAM_PATH}?after=3&stream=${streamId}` }, gap);
+  assert.ok(gap.body.includes(`id: ${streamId}:12\nevent: gap\ndata: {"missing":9}`));
+  assert.equal(sent(gap)[0], 13);
+  gap.emit('close');
+
+  const replacement = new LogBus();
+  replacement.push({ summary: '新实例第一行' });
+  const reset = fakeRes();
+  createLogStreamHandler(() => replacement)({ url: `${LOG_STREAM_PATH}?after=1&stream=${streamId}` }, reset);
+  assert.match(reset.body, /id: [a-f0-9-]{36}:0\nevent: reset/);
+  assert.deepEqual(sent(reset), [1], '即使序号相等，也不能把老游标用在新流水上');
+  assert.ok(!reset.body.includes(`id: ${streamId}:`));
+  reset.emit('close');
+});
+
 t('清屏之后序号不回退，面板按 after 追增量追得上（m78216 自查）', () => {
   const bus = new LogBus();
   bus.push({ kind: 'a' });
@@ -195,10 +229,16 @@ t('日志 SSE 路由注册冲突时回滚本次 recent，保留已有路由', ()
   assert.deepEqual([...routes], [[LOG_STREAM_PATH, existing]]);
   disposeExisting();
 
-  const fresh = installLogRoute(ctx);
+  const bus = new LogBus();
+  const fresh = installLogRoute(ctx, { getLogbus: () => bus });
   assert.equal(fresh.available, true);
   assert.deepEqual([...routes.keys()], [LOG_RECENT_PATH, LOG_STREAM_PATH]);
+  const open = fakeRes();
+  routes.get(LOG_STREAM_PATH)({ url: LOG_STREAM_PATH }, open);
+  assert.equal(bus.stats().subscribers, 1);
   fresh.dispose();
+  assert.equal(bus.stats().subscribers, 0, '热卸载关闭老流水的订阅，不能让浏览器停在僵尸连接');
+  assert.ok(open.ended, '浏览器能感知重载并重新连接');
   assert.equal(routes.size, 0);
 });
 

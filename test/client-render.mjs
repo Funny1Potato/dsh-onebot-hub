@@ -33,7 +33,9 @@ const check = async (name, fn) => {
 
 /** 最小的 React：createElement 出普通对象树、useState 真存状态、useEffect 只收集。 */
 const makeReact = () => {
-  const states = [];
+  const instances = new Map();
+  let states = [];
+  instances.set('page', states);
   const effects = [];
   let cursor = 0;
   const React = {
@@ -45,15 +47,20 @@ const makeReact = () => {
     useState: (init) => {
       const at = cursor++;
       if (!(at in states)) states[at] = typeof init === 'function' ? init() : init;
-      return [states[at], (next) => { states[at] = typeof next === 'function' ? next(states[at]) : next; }];
+      const instance = states;
+      return [instance[at], (next) => { instance[at] = typeof next === 'function' ? next(instance[at]) : next; }];
     },
     useEffect: (fn) => { effects.push(fn); },
   };
-  return { React, effects, reset: () => { cursor = 0; } };
+  return { React, effects, reset: (key = 'page') => {
+    if (!instances.has(key)) instances.set(key, []);
+    states = instances.get(key);
+    cursor = 0;
+  } };
 };
 
 /** 跑一遍浏览器半侧，返回能反复渲染的组件与收集到的写入。 */
-const boot = (value, { withForms = true, value2Throw = false, user = {}, secrets = [], snapSecrets = null, fetchImpl = null } = {}) => {
+const boot = (value, { withForms = true, value2Throw = false, user = {}, secrets = [], snapSecrets = null, fetchImpl = null, showAll = true, globals = {} } = {}) => {
   const { React, reset, effects } = makeReact();
   const registrations = [];
   const injections = [];
@@ -93,6 +100,7 @@ const boot = (value, { withForms = true, value2Throw = false, user = {}, secrets
     console: { error: () => {}, warn: () => {}, log: () => {} },
     setTimeout: () => 0,
     fetch: fetchImpl || (async () => ({ ok: true })),
+    ...globals,
   };
   sandbox.window.__ModuleLoader__ = { load: (spec) => { captured = spec; } };
   vm.createContext(sandbox);
@@ -116,6 +124,18 @@ const boot = (value, { withForms = true, value2Throw = false, user = {}, secrets
   assert.equal(registrations[0].spec.name, 'settings.section');
 
   const Page = registrations[0].component;
+  let overview = false;
+  const render = () => {
+    reset();
+    const tree = Page();
+    if (!showAll || overview) return tree;
+    const all = buttonsOf(tree).find((node) => textOf(node) === '全部设置');
+    if (!all) return tree;
+    overview = true;
+    all.props.onClick();
+    reset();
+    return Page();
+  };
   // 假 React 的 `useEffect` 只收集不执行；这里手动跑一遍（去重），才能测"取到清单之后才出下拉"。
   let effectCursor = 0;
   const runEffects = async () => {
@@ -128,9 +148,14 @@ const boot = (value, { withForms = true, value2Throw = false, user = {}, secrets
     runEffects,
     // 跑一轮"渲染 → 跑 effect → 再渲染"：effect 里读到的必须是**上一轮渲染后**的 state
     // （挂载标志还没生效就发请求会拿到闭包旧值），所以中间必须真渲染一次。
-    settle: async () => { reset(); Page(); await runEffects(); reset(); return Page(); },
+    settle: async () => { render(); await runEffects(); return render(); },
     reports: () => (sandbox.__ONEBOT_HUB_PROBE__ && sandbox.__ONEBOT_HUB_PROBE__.dump()) || [],
-    render: () => { reset(); return Page(); },
+    render,
+    main: () => {
+      injections[1].callback();
+      return registrations.find(({ spec }) => spec.name === 'main').component;
+    },
+    Page, React, reset, effects,
   };
 };
 
@@ -999,14 +1024,165 @@ await check('能力白名单：勾选即写入 JSON；danger 的项不会混进 
   assert.deepEqual(JSON.parse(writes[0].value), ['delete_msg'], '勾上撤回 = 数组里只剩它');
 });
 
+const findNode = (tree, pred) => {
+  let found;
+  walk(tree, (node) => { if (!found && pred(node)) found = node; });
+  return found;
+};
+const buttonFor = (tree, label) => buttonsOf(tree).find((node) => textOf(node) === label);
+const treeText = (tree) => {
+  const text = [];
+  walk(tree, (node) => text.push(textOf(node)));
+  return text.join(' ');
+};
+const byClass = (tree, name) => findNode(tree, (node) => node.props.className?.split(' ').includes(name));
+
 await check('运维面板：会话键、权限预览、失败队列三块都在，路径与路由同源', () => {
   assert.ok(/HUB_OPS_PATH\s*=\s*'\/onebot-hub\/ops'/.test(clientText), '前端路径要写死这一个');
   const routeText = fs.readFileSync(path.join(root, 'lib', 'ops', 'route.js'), 'utf8');
   assert.ok(routeText.includes("export const OPS_PATH = '/onebot-hub/ops'"), '路由与前端必须同一个路径');
   assert.ok(/failures:\s*Array\.isArray\(body && body\.failures\)/.test(clientText), '快照里要带上失败队列');
   assert.ok(/op: 'replay'/.test(clientText) && /op: 'forget_failure'/.test(clientText), '两个按钮的动作名要对得上路由');
-  assert.ok(/head === 'capability'/.test(clientText), '面板挂在「能力」那一组');
+  const app = boot(BASE_VALUE, { showAll: false });
+  assert.equal(findNode(app.render(), (node) => node.type === 'input' && node.props.placeholder === 'group:123456 或 private:10001'), undefined);
+  buttonFor(app.render(), '运维').props.onClick();
+  assert.ok(treeText(app.render()).includes('权限与数据'), '运维分类内有独立面板');
   assert.ok(/'暂停'/.test(clientText) && /'恢复'/.test(clientText), '任务台账要有暂停/恢复');
+});
+
+await check('设置默认连接页，跨分类搜索，切换分类不丢草稿', async () => {
+  const app = boot({ ...BASE_VALUE, upstreamType: 'onebot' }, { showAll: false });
+  let tree = app.render();
+  let controls = controlsFor(tree);
+  assert.ok(buttonFor(tree, '连接').props['aria-pressed']);
+  assert.ok(controls.has('upstreamType'));
+  assert.ok([...controls.keys()].indexOf('upstreamType') < [...controls.keys()].indexOf('upstreamMode'));
+  assert.ok(!controls.has('agent.mode'));
+  buttonFor(tree, 'Agent 与权限').props.onClick();
+  controlsFor(app.render()).get('agent.mode').props.onChange({ target: { value: 'active' } });
+  tree = app.render();
+  const search = (page) => findNode(page, (node) => node.type === 'input' && node.props.type === 'search');
+  search(tree).props.onChange({ target: { value: 'vision.mode' } });
+  tree = app.render();
+  assert.ok(controlsFor(tree).has('vision.mode'), '不应局限于所选分类');
+  search(tree).props.onChange({ target: { value: '' } });
+  assert.equal(controlsFor(app.render()).get('agent.mode').props.value, 'active');
+  buttonFor(app.render(), '运维').props.onClick();
+  buttonFor(app.render(), '保存 1 项').props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.mutations[0][0].path.join('.'), 'agent.mode');
+});
+
+await check('日志终端快照接实时，筛选叠加、暂停滚动、设置返回、断流与卸载', async () => {
+  const sid = 'abcdefff-0000-4000-a000-000000000001';
+  const sid2 = 'abcdefff-0000-4000-a000-000000000002';
+  const sources = [];
+  const timers = new Map();
+  const written = [];
+  let ts = 0;
+  class Source {
+    constructor(url) { this.url = url; this.handlers = {}; this.readyState = 0; sources.push(this); }
+    addEventListener(name, handler) { this.handlers[name] = handler; }
+    send(name, data, lastEventId = '') {
+      (name === 'message' ? this.onmessage : this.handlers[name])({ data: JSON.stringify(data), lastEventId });
+    }
+    close() { this.closed = true; }
+  }
+  const row = (seq, more = {}) => ({ seq, kind: 'upstream', sessionKey: 'group:12345', action: 'message/group', summary: `行 ${seq}`, ...more });
+  const app = boot(BASE_VALUE, {
+    globals: { EventSource: Source, setTimeout: (fn, ms) => (timers.set(++ts, { fn, ms }), ts), clearTimeout: (id) => timers.delete(id) },
+    fetchImpl: async (url) => ({ ok: true, json: async () => {
+      written.push(url);
+      return { ok: true, streamId: sid, rows: [row(1), row(2)], stats: { size: 2, limit: 2000 } };
+    } }),
+  });
+  const main = app.main();
+  const workbench = () => { app.reset('main'); return main(); };
+  const terminalNode = (tree) => byClass(tree, 'oh-workbench-pane').children[0];
+  const terminal = (tree = workbench()) => {
+    const el = terminalNode(tree);
+    app.reset('terminal');
+    return el.type(el.props);
+  };
+  const start = terminal();
+  const startEffect = app.effects.at(-2);
+  const stop = startEffect();
+  await new Promise((resolve) => setImmediate(resolve));
+  const panes = (tree) => tree.children.filter((node) => node.props?.className?.includes('oh-workbench-pane'));
+  const output = (tree) => byClass(tree, 'oh-terminal-output');
+  const labels = (tree) => output(tree).children.filter((wrap) => wrap.children[0]?.type === 'button').map((wrap) => wrap.children[0].props.title);
+  const select = (tree, name) => findNode(tree, (node) => node.props['aria-label'] === name);
+  const doc = { scrollTop: 0, scrollHeight: 600, clientHeight: 100 };
+  output(start).props.ref(doc);
+  app.effects.at(-1)();
+  assert.equal(doc.scrollTop, 600, '挂载时跟随底部');
+  assert.equal(written.filter((url) => url === '/onebot-hub/log/recent?n=500').length, 1);
+  assert.equal(sources[0].url, `/onebot-hub/log/stream?after=2&stream=${sid}`);
+  sources[0].onopen();
+  const send = (line) => sources[0].send('message', line, `${sid}:${line.seq}`);
+  const tick = (ms) => { for (const [id, job] of [...timers]) if (job.ms === ms) { timers.delete(id); job.fn(); } };
+  send(row(2)); // 快照与推送重叠时不重复。
+  send(row(3, { kind: 'downstream', sessionKey: 'down:bot', ok: false, action: 'send_group_msg', summary: '未连接', detail: { params: { group_id: 12345, message_id: 7012 } } }));
+  send(row(4, { kind: 'downstream', ok: true, summary: '新操作' }));
+  tick(40);
+  assert.deepEqual(labels(terminal()).map((title) => title.match(/行 [12]|未连接|新操作/)[0]), ['行 1', '行 2', '未连接', '新操作']);
+  let tree = terminal();
+  select(tree, '日志类型').props.onChange({ target: { value: 'downstream' } });
+  select(tree, '日志会话').props.onChange({ target: { value: 'group:12345' } });
+  findNode(tree, (node) => node.props.type === 'checkbox').props.onChange({ target: { checked: true } });
+  select(tree, '搜索日志').props.onChange({ target: { value: '7012' } });
+  tree = terminal();
+  assert.equal(labels(tree).length, 1);
+  assert.ok(labels(tree)[0].includes('未连接'));
+  doc.scrollTop = 32;
+  output(tree).props.onScroll({ currentTarget: doc });
+  tree = terminal();
+  output(tree).children[0].children[0].props.onClick();
+  tree = terminal();
+  assert.ok(output(tree).children[0].children[0].props['aria-expanded']);
+  buttonFor(tree, '枢纽设置').props.onClick();
+  let work = workbench();
+  assert.ok(panes(work)[0].props.hidden);
+  assert.equal(findNode(work, (node) => node.type === app.Page).type, app.Page, '与宿主设置入口使用同一组件');
+  send(row(5, { kind: 'system', summary: '不符合筛选' }));
+  send(row(6, { kind: 'downstream', ok: false, detail: { params: { group_id: 12345, message_id: 7012 } }, summary: '又失败' }));
+  tick(40);
+  tree = terminal(work);
+  assert.equal(labels(tree).length, 1);
+  assert.ok(treeText(tree).includes('有 1 条新日志符合筛选'));
+  doc.scrollTop = 0;
+  buttonFor(work, '返回日志').props.onClick();
+  work = workbench();
+  assert.equal(panes(work)[0].props.hidden, false);
+  assert.equal(panes(work)[1].props.hidden, true);
+  tree = terminal(work);
+  app.effects.at(-1)();
+  assert.equal(doc.scrollTop, 32);
+  assert.equal(select(tree, '搜索日志').props.value, '7012');
+  assert.ok(output(tree).children[0].children[0].props['aria-expanded']);
+  buttonFor(tree, '回到最新').props.onClick();
+  tree = terminal();
+  assert.equal(labels(tree).length, 2);
+  assert.ok(labels(tree)[1].includes('又失败'));
+  sources[0].readyState = 2;
+  sources[0].onerror();
+  assert.ok(treeText(terminal()).includes('重连中'));
+  tick(3000);
+  assert.equal(sources[1].url, `/onebot-hub/log/stream?after=6&stream=${sid}`);
+  sources[1].send('reset', {}, `${sid2}:0`);
+  sources[1].send('message', row(1), `${sid2}:1`);
+  tick(40);
+  tree = terminal();
+  assert.equal(labels(tree).length, 0, '重置清旧记录但保留筛选');
+  select(tree, '搜索日志').props.onChange({ target: { value: '' } });
+  select(tree, '日志类型').props.onChange({ target: { value: 'all' } });
+  findNode(tree, (node) => node.props.type === 'checkbox').props.onChange({ target: { checked: false } });
+  tree = terminal();
+  assert.equal(labels(tree).length, 1, '新实例从较小的序号开始也会显示');
+  buttonFor(tree, '清空显示').props.onClick();
+  assert.equal(labels(terminal()).length, 0);
+  stop();
+  assert.equal(sources[1].closed, true);
 });
 
 const failed = results.filter((row) => !row.ok);

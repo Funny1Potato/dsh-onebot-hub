@@ -2144,6 +2144,9 @@ async function runAsyncChecks() {
       /自己发过的消息/.test(DEFAULT_GUIDANCE) && DEFAULT_GUIDANCE.includes('滤掉'),
       'guidance 缺"读上下文先滤掉自己发过的消息"这条判据',
     );
+    const topicTiming = DEFAULT_GUIDANCE.split('\n').find((line) => line.includes('发送时间和内容')) ?? '';
+    assert.match(topicTiming, /间隔较长，且没有明显关联，可以认为前一个话题已经结束/);
+    assert.match(topicTiming, /明确引用或内容明显在接续，隔得久也可以接着聊/);
     // 被拒就停（`m27996` 用户给的原文）：2026-10-27 真机被 write 闸拒了之后，模型照着
     // 拒绝话去翻文件系统找配置文件，翻了二十步还进了 node_modules 读插件源码。这条是止损线。
     assert.ok(
