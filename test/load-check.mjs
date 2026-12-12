@@ -2508,6 +2508,160 @@ await checkAsync('onebot_memory_audit 能执行', async () => {
     }
   });
 
+  // 真正执行两个工具；只替换上游，记录过了权限检查后实际送出的参数。
+  function forwardHub(dir = '') {
+    const stub = makeCtx();
+    const live = apply(stub.ctx, {
+      persist: Boolean(dir), storageDir: dir, upstreamUrl: '', downstreamTargets: '[]',
+      agent: { mode: 'observer' }, retention: { days: 0 }, memory: { isolation: { trustedPrivates: '["98765"]' } },
+    });
+    const calls = [];
+    live.upstream = {
+      isConnected: true, stop() {},
+      async request(action, params, timeoutMs) {
+        calls.push({ action, params, timeoutMs });
+        return { status: 'ok', retcode: 0, data: { messages: [{ content: params.id }] } };
+      },
+    };
+    const tools = (sessionKey) => {
+      const { agentTools } = probeHub(live, { sessionKey });
+      const get = (name) => agentTools.find((t) => t.name === name);
+      return {
+        media: (args) => get('onebot_media').execute({ action: 'get_forward_msg', ...args }),
+        call: (params, extra) => get('onebot_call').execute({ action: 'get_forward_msg', params: JSON.stringify(params), ...extra }),
+      };
+    };
+    const record = (message_id, message, options = {}) => live.timeline.record({
+      direction: 'upstream-in', linkId: live.upstreamLinkId,
+      event: { post_type: 'message', message_type: 'group', group_id: 43210, user_id: 11223, message_id, message, ...options },
+    });
+    return { live, calls, tools, record, close: () => { for (const { dispose } of stub.recorded.effects.reverse()) dispose?.(); } };
+  }
+
+  await checkAsync('合并转发：两个工具都将资源号、外层号和 rawRef 解析成同一个上游请求', async () => {
+    const f = forwardHub();
+    try {
+      const id = 'FWD/opaque+key==';
+      const msg = [{ type: 'forward', data: { id, content: [{ text: '不应出现在占位符中' }] } }];
+      f.live.handleUpstreamEvent({ post_type: 'message', message_type: 'group', group_id: 43210, user_id: 11223,
+        message_id: 74921, message: msg, self_id: 30001000 });
+      const row = f.live.timeline.byId('74921');
+      assert.ok(row.text.includes(id) && !row.text.includes('不应出现在占位符中'));
+      assert.deepEqual(f.calls, [], '收到转发不能自动取内容');
+      const { media, call } = f.tools('group:43210');
+      for (const ask of [media, call]) {
+        for (const params of [{ id }, { file: id }, { message_id: id }, { message_id: '74921' }, { id: row.id }, { id, message_id: '74921' }]) {
+          const before = f.calls.length;
+          const out = JSON.parse(await ask(params));
+          assert.equal(out.data.messages[0].content, id);
+          assert.equal(f.calls.length, before + 1);
+          assert.deepEqual(f.calls.at(-1), { action: 'get_forward_msg', params: { id, file: id, message_id: id }, timeoutMs: 60000 });
+        }
+      }
+      await call({ message_id: 74921 }, { action: 'get_forward_msg_async', timeoutMs: 3100 });
+      assert.equal(f.calls.at(-1).params.id, id);
+      assert.equal(f.calls.at(-1).timeoutMs, 3100);
+      await media({ message_id: '74921', timeoutMs: 4100 });
+      assert.equal(f.calls.at(-1).timeoutMs, 4100);
+      assert.deepEqual(row.payload.message, msg);
+      await call({ message_id: 74921 }, { action: 'get_msg' });
+      assert.deepEqual(f.calls.at(-1).params, { message_id: 74921 }, '其它 action 不得换号');
+      let attempts = 0;
+      f.live.upstream.request = async () => {
+        attempts += 1;
+        return { status: 'failed', retcode: 1200, msg: '上游请求超时', data: null };
+      };
+      const timeout = JSON.parse(await media({ file: id }));
+      assert.equal(timeout.retcode, 1200);
+      assert.equal(timeout.ok, false);
+      assert.equal(attempts, 1, '真正的上游超时不应换别名反复发送');
+    } finally { f.close(); }
+  });
+
+  await checkAsync('合并转发：同号不串群私聊，混填、越权、通知、正文和未知资源均不出站', async () => {
+    const f = forwardHub();
+    try {
+      const group = f.tools('group:43210');
+      const priv = f.tools('private:11223');
+      const mine = 'group-key';
+      const hidden = 'private/key+1';
+      const privateEvent = { message_type: 'private', group_id: undefined };
+      f.record(1, [{ type: 'forward', data: { forward_id: mine } }]);
+      await group.media({ id: '1' }); // 建好内存索引后继续收消息
+      f.record(1, [{ type: 'forward', data: { res_id: hidden } }], privateEvent);
+      f.record(2, [{ type: 'text', data: { text: `[CQ:forward,id=${hidden}]` } }]);
+      f.record(3, [{ type: 'forward', data: { id: hidden } }], { post_type: 'notice', notice_type: 'group_recall' });
+      f.record(4, [{ type: 'json', data: { data: JSON.stringify({ app: 'other', meta: { detail: { resid: hidden, title: '聊天记录' } } }) } }]);
+      f.record(5, [{ type: 'forward', data: { id: 'other' } }]);
+      f.record(6, [{ type: 'forward', data: { id: 'a' } }, { type: 'forward', data: { id: 'b' } }]);
+      f.record(7, [{ type: 'xml', data: { data: `<msg serviceID="35" brief=' m_resid="${hidden}"'/>` } }]);
+      f.record(8, [{ type: 'forward', data: { content: [{ type: 'forward', data: { id: hidden } }] } }]);
+      f.live.timeline.record({ direction: 'downstream-out', linkId: 'mirror', event: {
+        post_type: 'message', message_type: 'group', group_id: 43210, message_id: 9,
+        message: [{ type: 'forward', data: { id: hidden } }],
+      } });
+      await group.media({ message_id: '1' });
+      assert.equal(f.calls.at(-1).params.id, mine);
+      await priv.call({ message_id: 1 });
+      assert.equal(f.calls.at(-1).params.id, hidden);
+      const before = f.calls.length;
+      for (const ask of [group.call, group.media]) {
+        for (const args of [{ id: hidden }, { file: hidden }, { id: hidden, group_id: 43210 }, { id: mine, group_id: 55555 },
+          { file: 'unknown/id' }, { message_id: '2' }, { id: '3' }, { id: '4' }, { id: mine, file: 'other' },
+          { id: mine, message_id: hidden }, { file: 'unknown/id', id: mine }, { id: '6' }, {}]) {
+          await assert.rejects(() => ask(args), /get_forward_msg/);
+        }
+      }
+      await assert.rejects(() => priv.media({ id: mine }), /读取的范围/);
+      assert.equal(f.calls.length, before);
+      await group.call({ message_id: 6, id: 'b' });
+      assert.equal(f.calls.at(-1).params.id, 'b');
+      const full = f.tools('private:98765');
+      await full.call({ file: 'unindexed/opaque' });
+      assert.equal(f.calls.at(-1).params.id, 'unindexed/opaque');
+      await full.media({ id: hidden });
+      assert.equal(f.calls.at(-1).params.id, hidden);
+      f.live.timeline.dropSession('group:43210');
+      await assert.rejects(() => group.media({ id: mine }), /不在我的索引/);
+      f.live.timeline.clear();
+      await assert.rejects(() => priv.call({ id: hidden }), /不在我的索引/);
+    } finally { f.close(); }
+  });
+
+  await checkAsync('合并转发：重启从原始记录恢复 CQ 与卡片资源号，清理会话和过期数据后失效', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'doh-forward-'));
+    let f;
+    try {
+      f = forwardHub(dir);
+      const ref = f.record(701, '[CQ:forward,id=aa/bb&#44;cc==]').id;
+      f.record(702, [{ type: 'json', data: { data: JSON.stringify({ app: 'com.tencent.multimsg', meta: { detail: { resid: 'json-key' } } }) } }]);
+      f.record(703, [{ type: 'xml', data: { data: '<msg serviceID="35" m_resid="xml-key"><title>聊天记录</title></msg>' } }]);
+      f.record(704, [{ type: 'forward', data: { id: 'elsewhere' } }], { group_id: 66666 });
+      f.close();
+      f = forwardHub(dir);
+      const { call, media } = f.tools('group:43210');
+      assert.equal(f.live.timeline.byId('701'), null, '测试必须从空内存环开始');
+      await Promise.all([media({ id: 'aa/bb,cc==' }), call({ message_id: 701 }), media({ id: ref })]);
+      assert.deepEqual(f.calls.map((x) => x.params.id), Array(3).fill('aa/bb,cc=='));
+      await call({ message_id: 702 });
+      await media({ file: '703' });
+      assert.deepEqual(f.calls.slice(-2).map((x) => x.params.id), ['json-key', 'xml-key']);
+      f.record(705, [{ type: 'forward', data: { id: 'after-load' } }]);
+      await media({ message_id: '705' });
+      assert.equal(f.calls.at(-1).params.id, 'after-load');
+      assert.equal((await f.live.recall.purgeSession('group:43210')).ok, true);
+      await assert.rejects(() => media({ id: 'after-load' }), /不在我的索引/);
+      await assert.rejects(() => call({ id: 'json-key' }), /不在我的索引/);
+      await media({ id: 'elsewhere' });
+      f.live.recall.now = () => Date.now() + 3 * 86400000;
+      await f.live.recall.prune({ days: 1 });
+      await assert.rejects(() => call({ id: 'elsewhere' }), /不在我的索引/);
+    } finally {
+      f?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   await checkAsync('onebot_reply（直发版）images：hub-media 引用发之前解析成 blob 本地路径（修1，真机 failed -1935986436）', async () => {
     // 共享 Hub 的批次扫描可能在两次 send 间隔内唤醒，污染上游调用账本。
     const stub = makeCtx();
