@@ -3096,7 +3096,7 @@ t('看图：两种手段、按 sha256 缓存、看不见就降级不猜（M14-V/
     },
   };
 
-  const vision = new Vision({ storage, log: () => {}, mode: 'both', provider: 'p', model: 'm' });
+  const vision = new Vision({ storage, log: () => {}, mode: 'both', provider: 'p', model: 'm', reasoningEffort: 'low' });
   assert.equal(vision.enabled, false, 'llm 没接进来就不算开着');
   vision.attach({ llm, attachments });
   assert.equal(vision.mode, 'both');
@@ -3142,6 +3142,7 @@ t('看图：两种手段、按 sha256 缓存、看不见就降级不猜（M14-V/
   assert.equal(overridden.text, '一只橘猫趴在窗台上。');
   assert.equal(streamArgs.at(-1).provider, 'other', '会话级覆盖要传进 llm.stream');
   assert.equal(streamArgs.at(-1).model, 'vision-x');
+  assert.ok(!('reasoningEffort' in streamArgs.at(-1)), '换识图模型后不能继承原模型的档位');
   assert.equal(vision.model, 'm', '覆盖只作用于这一次调用，不动模块默认值');
   // 没给 override 时仍是模块默认（线上=空，即系统默认模型）
   await vision.describeImage({
@@ -3151,6 +3152,7 @@ t('看图：两种手段、按 sha256 缓存、看不见就降级不猜（M14-V/
   });
   assert.equal(streamArgs.at(-1).provider, 'p');
   assert.equal(streamArgs.at(-1).model, 'm');
+  assert.equal(streamArgs.at(-1).reasoningEffort, 'low');
 
   // segment 手段：图片做成内容段，非图片与重复的都不给
   const parts = vision.segmentParts([

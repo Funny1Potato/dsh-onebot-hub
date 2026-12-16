@@ -307,8 +307,8 @@ t('前缀可配：文案里不许写死 `/`，`!` 前缀下 /help 与 /model 的
     event: { ...GROUP_EVENT, message: [{ type: 'text', data: { text: '!model' } }] },
     sessionKey: 'group:55555',
   });
-  assert.match(list.reply, /!model 3/, '清单提示里的命令要用配置的前缀');
-  assert.ok(!list.reply.includes('/model 3'), '不许写死 /model');
+  assert.match(list.reply, /!model 1/, '选用清单里真实存在的编号和配置的前缀');
+  assert.ok(!list.reply.includes('/model 1'), '不许写死 /model');
 
   const bad = await r.handle({
     event: { ...GROUP_EVENT, message: [{ type: 'text', data: { text: '!model 瞎写' } }] },
@@ -541,6 +541,71 @@ t('/model 与 /vmodel：按会话换聊天/识图模型（清单、编号、defa
   // 会话键原样透传（别的形状的会话也照办）
   await send('/model 1', 'channel:guild-7/room-9');
   assert.equal(calls.at(-1)[1], 'channel:guild-7/room-9');
+});
+
+t('模型命令：自定义前缀、无档位、查询失败、错误编号和越权都不能误切', async () => {
+  const current = { provider: 'p', model: 'a' };
+  const writes = [];
+  const models = {
+    current: () => current,
+    list: async () => [{ id: 'p', models: [{ id: 'a' }, { id: 'b' }] }],
+    efforts: async ({ model }) => ({ ok: model !== 'offline', defaultEffort: model === 'a' ? 'fast' : '',
+      efforts: model === 'none' || model === 'offline' ? [] : [{ id: 'fast', name: '快' }, { id: 'deep', name: '深入' }] }),
+    set: (key, kind, ref) => { writes.push({ key, kind, ref }); return { [kind]: ref }; },
+  };
+  const router = new ChatCommands({ services: { models }, config: { prefix: '!', superUsers: ['10001'] } });
+  const send = (text, userId = '10001') => router.handle({ event: GROUP_EVENT, text, userId, sessionKey: 'group:1' });
+  assert.equal((await send('!model effort deep', '10002')).reply, null);
+  assert.match((await send('!model')).reply, /思考强度：fast（模型默认）.*!model effort/);
+  const menu = (await send('!视觉模型 思考强度')).reply;
+  assert.match(menu, /1\. fast（快） ← 当前/);
+  assert.match(menu, /!vmodel effort 2/);
+  assert.ok(!menu.includes('/vmodel'));
+  const rejected = (await send('!model 2 bad')).reply;
+  assert.match(rejected, /p\/b.*未更改/);
+  assert.match(rejected, /!model 2 fast/);
+  assert.ok(!rejected.includes('当前思考强度'), '切换失败时不能把目标模型的默认档误报成当前档');
+  assert.match((await send('!vmodel p/none high')).reply, /没有声明/);
+  assert.match((await send('!model p/offline high')).reply, /暂时查不到/);
+  assert.match((await send('!model effort 0')).reply, /未更改/);
+  assert.equal(writes.length, 0);
+  assert.match((await send('!聊天模型 强度 深入')).reply, /思考强度：deep/);
+  assert.deepEqual(writes[0].ref, { ...current, reasoningEffort: 'deep' });
+  assert.equal(current.reasoningEffort, undefined, '查询结果是只读的');
+});
+
+t('同会话的模型命令按发送顺序执行；不阻塞其它会话，清理期间迟到的查询不能写回', async () => {
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  let generation = 0;
+  const writes = [];
+  const byKey = new Map();
+  const services = {
+    hub: { mind: { generationOf: () => generation, isGenerationCurrent: (_, gen) => gen === generation } },
+    models: {
+      current: (k) => byKey.get(k) ?? { provider: 'p', model: 'before' },
+      list: () => pending,
+      efforts: async () => ({ ok: true, efforts: [{ id: 'auto' }] }),
+      set: (k, _, ref) => { writes.push(ref); byKey.set(k, ref); return { chat: ref }; },
+    },
+  };
+  const router = new ChatCommands({ services, config: { superUsers: ['10001'] } });
+  const send = (text, sessionKey = 'group:1') => router.handle({ event: GROUP_EVENT, text, sessionKey });
+  const first = send('/model 1');
+  const second = send('/model effort auto');
+  await send('/model p/other', 'group:2');
+  assert.deepEqual(writes.map((r) => r.model), ['other']);
+  release([{ id: 'p', models: [{ id: 'after' }] }]);
+  await Promise.all([first, second]);
+  assert.deepEqual(writes.map((r) => r.model), ['other', 'after', 'after']);
+  assert.equal(writes[2].reasoningEffort, 'auto');
+  const racing = send('/model effort auto');
+  byKey.set('group:1', { provider: 'p', model: 'external' });
+  assert.match((await racing).reply, /查询期间.*已切换/);
+  const late = send('/model effort auto');
+  generation += 1;
+  assert.match((await late).reply, /未生效/);
+  assert.equal(writes.length, 3);
 });
 
 t('/model：宿主没接上 llm 通道时如实说，不编模型名', async () => {

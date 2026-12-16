@@ -19,9 +19,11 @@ import {
   SessionModels,
   flattenModels,
   formatModelRef,
+  modelSelection,
   normalizeModelRef,
   parseModelArg,
   renderModelList,
+  resolveEffort,
   resolveModelArg,
 } from '../lib/models.js';
 import { JsonStore } from '../lib/storage.js';
@@ -121,6 +123,25 @@ t('flattenModels：编号连续、跳过坏条目', () => {
   assert.deepEqual(flattenModels(null), []);
 });
 
+t('模型和强度组合：档位按目标模型的顺序或名字解析，落盘值必须是原始 ID', () => {
+  assert.deepEqual(resolveModelArg('3 high', PROVIDERS), {
+    kind: 'ref', ref: { provider: 'volcengine', model: 'doubao-vision-pro' }, effort: 'high',
+  });
+  assert.deepEqual(resolveModelArg('deepseek / deepseek-chat 2', []), {
+    kind: 'ref', ref: { provider: 'deepseek', model: 'deepseek-chat' }, effort: '2',
+  });
+  assert.deepEqual(parseModelArg('effort'), { kind: 'effort', effort: '' });
+  assert.deepEqual(parseModelArg('强度 3'), { kind: 'effort', effort: '3' });
+  for (const input of ['0 high', 'default high', '/missing-provider high']) {
+    assert.equal(parseModelArg(input).kind, 'error', input);
+  }
+  const choices = [{ id: 'fast', name: '快' }, { id: 'customXL', name: '深入' }, { id: 'x', name: 'Extra Deep' }];
+  for (const arg of ['2', 'customxl', '深入']) assert.equal(resolveEffort(arg, choices), 'customXL');
+  assert.equal(resolveEffort(parseModelArg('effort Extra Deep').effort, choices), 'x');
+  for (const arg of ['4', '0', 'high', '-1', 'high extra', '1 2']) assert.equal(resolveEffort(arg, choices), null);
+  assert.equal(resolveEffort('default', []), '');
+});
+
 t('resolveModelArg：编号按清单取，越界要说"共几个"', () => {
   assert.deepEqual(resolveModelArg('2', PROVIDERS), { kind: 'ref', ref: { provider: 'deepseek', model: 'deepseek-reasoner' } });
   assert.deepEqual(resolveModelArg('volcengine/doubao-vision-pro', PROVIDERS), {
@@ -143,7 +164,7 @@ t('renderModelList：分组、标当前、超出每组就截断并注明', () =>
 
   // 前缀可配（m02289）：提示语里的命令要用调用方给的前缀，不许写死 `/`
   const bang = renderModelList({ providers: PROVIDERS, prefix: '!', command: 'vmodel' });
-  assert.match(bang, /`!vmodel 3`/);
+  assert.match(bang, /!vmodel 1 /);
   assert.ok(!bang.includes('/vmodel'), `不许写死斜杠：\n${bang}`);
   const generic = renderModelList({ providers: PROVIDERS });
   assert.match(generic, /直接写 `provider\/model`/, '给不出命令名就不编一个');
@@ -232,6 +253,49 @@ t('SessionModels：注入时钟记在 at 上（排查"什么时候换的"）', (
   const models = new SessionModels({ storage: null, now: () => 1_700_000_000_000 });
   models.set('group:1', 'chat', { model: 'm' });
   assert.equal(models.get('group:1').at, 1_700_000_000_000);
+});
+
+t('SessionModels：只调强度不固定模型；切换、重启和复位都按会话、用途和完整路由区分', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-efforts-'));
+  try {
+    const storage = new JsonStore({ dir });
+    const key = 'group:55555';
+    const a = { provider: 'a', model: 'vendor/m' };
+    const b = { provider: 'b', model: 'vendor/m' };
+    const c = { provider: 'b', model: 'other' };
+    let base = { ...a, reasoningEffort: 'medium' };
+    const restart = () => new SessionModels({ storage, defaultFor: () => base });
+    const s = restart();
+    s.set(key, 'chat', { ...a, reasoningEffort: 'high' }, { effortOnly: true });
+    assert.deepEqual(s.chatFor(key), { ...a, reasoningEffort: 'high' });
+    assert.equal(storage.read(SESSION_MODELS_FILE).sessions[key].chat, null);
+    assert.equal(s.visionFor(key), null);
+    base = { ...b, reasoningEffort: 'low' };
+    assert.equal(restart().chatFor(key), null, '跟随部署默认，不把旧强度带给同名模型');
+    s.set(key, 'chat', { ...b, reasoningEffort: 'max' });
+    s.set(key, 'vision', { ...a, reasoningEffort: 'low' });
+    s.set('private:55555', 'chat', { ...a, reasoningEffort: 'min' });
+    s.set(key, 'chat', c);
+    const r = restart();
+    assert.deepEqual(r.chatFor(key), c);
+    assert.deepEqual(modelSelection(base, r.chatFor(key)), c, '无覆盖的其它模型不继承默认路由的强度');
+    r.set(key, 'chat', a);
+    assert.equal(r.chatFor(key).reasoningEffort, 'high');
+    assert.equal(r.visionFor(key).reasoningEffort, 'low');
+    r.set(key, 'chat', b);
+    assert.equal(r.chatFor(key).reasoningEffort, 'max');
+    r.set(key, 'chat', null);
+    assert.equal(r.chatFor(key), null);
+    assert.deepEqual(modelSelection(base, r.chatFor(key)), base);
+    assert.equal(r.remembered(key, 'chat', b), undefined);
+    assert.equal(r.remembered(key, 'chat', a), 'high');
+    r.set(key, 'vision', { ...a, reasoningEffort: '' }, { effortOnly: true });
+    assert.deepEqual(restart().visionFor(key), a, '恢复强度不切换模型');
+    r.clear(key);
+    const last = restart();
+    assert.equal(last.remembered(key, 'chat', a), undefined);
+    assert.equal(last.chatFor('private:55555').reasoningEffort, 'min');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 await Promise.all(pending);

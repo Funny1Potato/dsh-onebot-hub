@@ -96,6 +96,7 @@ const checkAsync = async (label, fn) => {
  */
 function fakeAgentCtx(recorded, opts = {}) {
   let firstRegisterFailed = false;
+  let mask = new Set();
   const agentCtx = {
     systemPrompt: {
       context: (spec) => {
@@ -129,12 +130,20 @@ function fakeAgentCtx(recorded, opts = {}) {
         }
         return () => {};
       },
-      // 全局工具视图（globalToolNames 读它）：用例往 recorded.agentToolSchemas 里塞假清单。
-      schemas: () => recorded?.agentToolSchemas ?? [],
+      // 新宿主必须显式传 agent，旧宿主只提供 schemas()。
+      ...(opts.registryAgent ? {
+        getAll(agent) {
+          assert.equal(agent, opts.registryAgent, '必须读当前 Agent 的根注册表');
+          if (recorded.registryError) throw new Error(recorded.registryError);
+          return Object.freeze((recorded.agentToolSchemas ?? []).filter((t) => t.own || !mask.has(t.name)));
+        },
+      } : { schemas: () => recorded?.agentToolSchemas ?? [] }),
       // restrict(filter) 的调用记录（applyToolDeny 走它）——遮罩名单/生图工具放行的断言看这里。
       restrict: (filter = {}) => {
         recorded?.agentRestricts?.push(filter ?? null);
-        return () => {};
+        if (filter.deny?.includes('run_code')) throw new Error('reserved entry');
+        mask = new Set(filter.deny);
+        return () => mask.clear();
       },
     },
   };
@@ -321,10 +330,11 @@ function makeCtx(extraServices = {}) {
       }
       if (names.includes('agents')) {
         // 真宿主返回的是句柄 `{ agent, dispose }`，会话对象在 handle.agent。
-        const handle = (sessionId) => ({
+        const handle = (sessionId, options) => ({
           id: sessionId,
           agent: {
             id: sessionId,
+            model: extras.modelFor?.(options, sessionId),
             session: { id: sessionId, append(type, data) { recorded.sessionAppends.push({ id: sessionId, type, data }); } },
             followup(msg) {
               // 无 createUserMessage 的假宿主收到的是 `{role:'user', content:[…]}`，首段是文本。
@@ -339,23 +349,23 @@ function makeCtx(extraServices = {}) {
           agents: {
             async create(input) {
               recorded.created.push(input);
-              const h = handle(input.sessionId);
+              const h = handle(input.sessionId, input.agentOptions);
               if (extras.initialApproval) h.agent.session.append('approval/policy', { policy: extras.initialApproval });
-              const commit = await input.setup?.(fakeAgentCtx(recorded), h.agent);
+              const commit = await input.setup?.(fakeAgentCtx(recorded, { registryAgent: extras.newRegistry && h.agent }), h.agent);
               commit?.commit();
               return h;
             },
             async resume(input) {
               recorded.resumed.push(input);
               if (recorded.resumeError) return Promise.reject(new Error(recorded.resumeError));
-              const h = handle(input.resumeSessionId);
+              const h = handle(input.resumeSessionId, input.agentOptions);
               if (extras.initialApproval) h.agent.session.append('approval/policy', { policy: extras.initialApproval });
-              const commit = await input.setup?.(fakeAgentCtx(recorded), h.agent);
+              const commit = await input.setup?.(fakeAgentCtx(recorded, { registryAgent: extras.newRegistry && h.agent }), h.agent);
               commit?.commit();
               return h;
             },
           },
-          agentDefaultModel: {
+          agentDefaultModel: extras.agentDefaultModel ?? {
             currentSelection: () => ({ provider: 'qwen-tp', model: 'deepseek-v4.1-flash' }),
           },
         });
@@ -1343,16 +1353,22 @@ await checkAsync('模型清单路由（m024193）：有 llm 才真列，缺 llm 
   // `LlmResolvedModelInfo.reasoning = { efforts, defaultEffort }`——档位**嵌在 reasoning 里**，
   // `llm.listModels()` 给的 `LlmModelInfo` 压根没有这个字段，所以必须 resolve 一次。
   const efforts = {
-    'prov-a/m-reason': { reasoning: { efforts: [{ id: 'low', name: '低' }, { id: 'high', name: '高' }], defaultEffort: 'low' } },
+    'prov-a/m-reason': { reasoning: { efforts: [{ id: 'low', name: '低' }, { id: 'high', name: '高', description: '复杂任务' }], defaultEffort: 'low' } },
   };
+  let catalogReads = 0;
+  let effort = 'high';
   const fakeLlm = {
-    listProviders: async () => providers,
+    listProviders: async () => { catalogReads++; return providers; },
     listModels: async (providerId) => models[providerId] || [],
     resolveModelInfo: async (provider, model) => efforts[`${provider}/${model}`] || {},
   };
   // llm 服务晚于本插件注入时要等它注册；这里已经在了，走同步分支。
   const ctx = {
-    get: (key) => (key === 'webServer' ? { register: (route) => { registered.push(route); return () => {}; } } : key === 'llm' ? fakeLlm : undefined),
+    get: (key) => ({
+      webServer: { register: (route) => { registered.push(route); return () => {}; } },
+      llm: fakeLlm,
+      agentDefaultModel: { currentSelection: () => ({ provider: 'prov-a', model: 'm-reason', reasoningEffort: effort, extra: 'not-public' }) },
+    })[key],
   };
   const registered = [];
   const outcome = installModelListRoute(ctx);
@@ -1382,10 +1398,14 @@ await checkAsync('模型清单路由（m024193）：有 llm 才真列，缺 llm 
   const flat = body.providers.flatMap((entry) => entry.models);
   assert.deepEqual(flat.map((entry) => entry.id).sort(), ['m-plain', 'm-reason', 'only-one']);
   assert.equal(body.efforts.length, 0, '不带参数不给档位');
+  assert.deepEqual(body.defaultSelection, { provider: 'prov-a', model: 'm-reason', reasoningEffort: 'high' });
+  effort = 'low';
+  assert.equal((await call('GET')).body.defaultSelection.reasoningEffort, 'low', '目录缓存不影响系统默认选择');
+  assert.equal(catalogReads, 1);
   // 带 provider/model 才给档位，且只给**它自己声明的**那些。
   const withEfforts = (await call('GET', '?provider=prov-a&model=m-reason')).body;
   assert.equal(withEfforts.ok, true);
-  assert.deepEqual(withEfforts.efforts, [{ id: 'low', name: '低' }, { id: 'high', name: '高' }]);
+  assert.deepEqual(withEfforts.efforts, [{ id: 'low', name: '低' }, { id: 'high', name: '高', description: '复杂任务' }]);
   assert.equal(withEfforts.defaultEffort, 'low');
   const withoutEfforts = (await call('GET', '?provider=prov-a&model=m-plain')).body;
   assert.deepEqual(withoutEfforts.efforts, [], '没声明 reasoning 的模型不该编出档位');
@@ -2236,14 +2256,172 @@ async function runAsyncChecks() {
     // 识图默认模型由 hub 配置决定（m024167）：默认配置下 `agent.defaultVisionModel` 为空，
     // 模块默认就是系统默认模型；会话级覆盖由 `hub.models`（SessionModels）+ 命令面提供。
     assert.equal(typeof hub.models?.set, 'function', 'hub.models 没装配');
-    assert.equal(hub.vision.provider, '', '识图模型的模块默认必须是空（系统默认模型）');
-    assert.equal(hub.vision.model, '');
+    assert.equal(hub.vision.provider, 'qwen-tp', '未单配识图模型时，传给 llm.stream 的是解析后的系统路由');
+    assert.equal(hub.vision.model, 'deepseek-v4.1-flash');
     hub.models.set('group:55555', 'vision', { provider: 'p', model: 'm' });
     assert.deepEqual(hub.models.visionFor('group:55555'), { provider: 'p', model: 'm' });
     assert.equal(hub.models.visionFor('group:66666'), null, '别的会话不该受影响');
     hub.models.set('group:55555', 'vision', null);
     const names = (hub.chatCommands?.describe?.().commands ?? []).concat(COMMAND_SPECS.map((spec) => spec.name));
     assert.ok(names.includes('model') && names.includes('vmodel'), `命令表里没有 /model 或 /vmodel：${names.join(',')}`);
+  });
+
+  await checkAsync('模型强度：初始 AgentOptions 带档位，/model 更新宿主的活模型，换路由不带旧档，恢复默认带回原档', async () => {
+    const system = { provider: 'sys', model: 'base', reasoningEffort: 'medium' };
+    const key = 'private:10001';
+    const changes = [];
+    const { ctx, recorded: rec } = makeCtx({
+      agentDefaultModel: { currentSelection: () => ({ ...system }) },
+      modelFor: (initial) => {
+        let selected = { ...initial };
+        return {
+          current: () => ({ ...selected }),
+          select(next) { changes.push({ ...next }); selected = { ...next }; },
+        };
+      },
+    });
+    const subject = apply(ctx, {
+      persist: false, upstreamUrl: '', downstreamTargets: '[]', upstreamSelfId: '30001000',
+      agent: { mode: 'assist', privates: '["10001"]', defaultModel: 'a/m', defaultReasoningEffort: 'high' },
+      chatCommands: { superUsers: '["10001"]' },
+    });
+    try {
+      await sleep(30);
+      await subject.mind.ensureAgent(key);
+      const expected = { provider: 'a', model: 'm', reasoningEffort: 'high' };
+      assert.deepEqual(rec.created.at(-1).agentOptions, expected);
+      assert.equal(changes.length, 0, '新会话已有正确初始选择，不额外写事件');
+      assert.deepEqual(subject.chatModelFor(key), expected);
+      assert.equal(subject.vision.model, system.model, '识图不借用聊天覆盖');
+      const command = (text) => subject.chatCommands.handle({ event: { post_type: 'message', user_id: 10001 }, text, sessionKey: key });
+      assert.equal((await command('/model b/m')).reason, 'ok');
+      assert.deepEqual(changes.at(-1), { provider: 'b', model: 'm' });
+      assert.deepEqual(subject.chatModelFor(key), changes.at(-1));
+      assert.deepEqual(subject.chatModelFor('private:10002'), expected, '另一会话不受影响');
+      assert.equal((await command('/model default')).reason, 'ok');
+      assert.deepEqual(changes.at(-1), expected);
+      assert.equal(changes.length, 2);
+    } finally {
+      for (const { dispose } of rec.effects.reverse()) dispose?.();
+    }
+  });
+
+  await checkAsync('模型命令选档：校验目标路由，覆盖休眠/活跃聊天与识图，切回恢复，复位不串会话', async () => {
+    const key = 'private:10001';
+    const base = { provider: 'a', model: 'm', reasoningEffort: 'high' };
+    const queries = [], streams = [];
+    let failLookup = false, failSelect = false, extra = 'max';
+    const llm = {
+      listProviders: () => [{ id: 'a' }, { id: 'b' }],
+      listModels: async (provider) => provider === 'a' ? [{ id: 'm' }] : [{ id: 'm' }, { id: 'org/name' }],
+      async resolveModelInfo(provider, model) {
+        queries.push(`${provider}/${model}`);
+        if (failLookup) throw new Error('temporary failure');
+        const ids = provider === 'a' ? ['low', 'high'] : ['fast', extra];
+        return { reasoning: { efforts: ids.map((id) => ({ id, name: id })), defaultEffort: ids[0] } };
+      },
+      async *stream(args) { streams.push(args); yield { type: 'text-delta', text: '一张图片。' }; },
+    };
+    const { ctx, recorded: rec } = makeCtx({ llm,
+      agentDefaultModel: { currentSelection: () => ({ ...base }) },
+      modelFor: (initial) => {
+        let selected = initial;
+        return {
+          current: () => ({ ...selected }),
+          select(next) { if (failSelect) throw new Error('selection rejected'); selected = { ...next }; },
+        };
+      },
+    });
+    const subject = apply(ctx, {
+      persist: false, upstreamUrl: '', downstreamTargets: '[]', upstreamSelfId: '30001000',
+      agent: { mode: 'assist', privates: '["10001"]', defaultVisionReasoningEffort: 'low' },
+      chatCommands: { superUsers: '["10001"]' },
+    });
+    const send = async (text) => (await subject.chatCommands.handle({ event: { post_type: 'message', user_id: 10001 }, text, sessionKey: key })).reply;
+    const describe = async () => {
+      await subject.vision.describeImage({ attachment: { attachmentId: 'sha256:ref' }, override: subject.models.visionFor(key) });
+      return streams.at(-1);
+    };
+    try {
+      await sleep(30);
+      assert.match(await send('/model'), /思考强度：high/);
+      assert.deepEqual(queries, ['a/m'], '只查当前模型的档位，不逐个预取');
+      const picked = await send('/model effort 1');
+      assert.match(picked, /思考强度：low/);
+      assert.match(picked, /未写入磁盘/, '关闭持久化时不承诺能跨重启保留');
+      assert.match(await send('/model effort'), /1\. low ← 当前 · 模型默认[\s\S]*effort default 使用配置默认档 high/);
+      assert.equal(rec.created.length, 0, '调档不会唤醒 agent');
+      await subject.mind.ensureAgent(key);
+      assert.deepEqual(rec.created.at(-1).agentOptions, { ...base, reasoningEffort: 'low' });
+      assert.match(await send('/model 2 high'), /不支持.*未更改/);
+      assert.equal(queries.at(-1), 'b/m');
+      assert.equal(subject.chatModelFor(key).reasoningEffort, 'low');
+      assert.match(await send('/model 2 max'), /思考强度：max/);
+      const other = { provider: 'b', model: 'm', reasoningEffort: 'max' };
+      assert.deepEqual(subject.chatModelFor(key), other);
+      assert.deepEqual(subject.chatModelFor('private:10002'), base);
+      assert.match(await send('/model effort'), /2\. max ← 当前[\s\S]*effort default 使用模型默认档 fast/);
+      failSelect = true;
+      assert.match(await send('/model effort fast'), /执行失败/);
+      failSelect = false;
+      assert.deepEqual(subject.models.chatFor(key), other, '宿主拒绝时不能改掉下次激活的选择');
+      assert.match(await send('/model 1'), /low（已恢复上次选择）/);
+      assert.match(await send('/model b/m'), /max（已恢复上次选择）/);
+      assert.match(await send('/vmodel b/m 1'), /思考强度：fast/);
+      assert.equal((await describe()).reasoningEffort, 'fast');
+      assert.equal(streams.at(-1).provider, 'b');
+      assert.deepEqual(subject.chatModelFor(key), other);
+      await send('/vmodel b/org/name max');
+      assert.equal((await describe()).model, 'org/name');
+      assert.equal(streams.at(-1).reasoningEffort, 'max');
+      await send('/vmodel 2');
+      assert.equal((await describe()).reasoningEffort, 'fast');
+      failLookup = true;
+      assert.match(await send('/vmodel effort max'), /无法核对/);
+      assert.equal(subject.models.visionFor(key).reasoningEffort, 'fast');
+      assert.match(await send('/vmodel effort default'), /已恢复默认/);
+      assert.ok(!('reasoningEffort' in await describe()));
+      assert.equal(streams.at(-1).provider, 'b');
+      await send('/vmodel default');
+      assert.equal((await describe()).reasoningEffort, 'low');
+      await send('/model default');
+      assert.deepEqual(subject.chatModelFor(key), base);
+      failLookup = false;
+      extra = 'new';
+      assert.match(await send('/model 2'), /不支持上次保存的档位/);
+      assert.deepEqual(subject.chatModelFor(key), base);
+      assert.match(await send('/model 2 default'), /思考强度：模型默认/);
+      assert.deepEqual(subject.chatModelFor(key), { provider: 'b', model: 'm' });
+      await send('/model effort new');
+      await send('/model default');
+      assert.match(await send('/reset'), /已清除各模型/);
+      assert.equal(subject.models.stats.sessions, 0, '只剩非当前路由的档位也要能清除');
+      assert.deepEqual(subject.chatModelFor(key), base);
+    } finally {
+      for (const { dispose } of rec.effects.reverse()) dispose?.();
+    }
+  });
+
+  await checkAsync('聊天强度留空：跟随系统时继承，显式选模型时不继承；旧宿主仍支持可变 selection', async () => {
+    const system = { provider: 'sys', model: 'base', reasoningEffort: 'high' };
+    for (const defaultModel of ['', 'p/m']) {
+      const { ctx, recorded: rec } = makeCtx({ agentDefaultModel: { currentSelection: () => ({ ...system }) } });
+      const subject = apply(ctx, {
+        persist: false, upstreamUrl: '', downstreamTargets: '[]', upstreamSelfId: '30001000',
+        agent: { mode: 'assist', privates: '["10001"]', defaultModel }, chatCommands: { superUsers: '["10001"]' },
+      });
+      try {
+        await sleep(30);
+        const key = 'private:10001';
+        await subject.mind.ensureAgent(key);
+        assert.deepEqual(rec.created.at(-1).agentOptions, defaultModel ? { provider: 'p', model: 'm' } : system);
+        const cmd = await subject.chatCommands.handle({ event: { post_type: 'message', user_id: 10001 }, text: '/model another/other', sessionKey: key });
+        assert.equal(cmd.reason, 'ok');
+        assert.deepEqual(subject.chatModelFor(key), { provider: 'another', model: 'other' });
+      } finally {
+        for (const { dispose } of rec.effects.reverse()) dispose?.();
+      }
+    }
   });
 
   await checkAsync('/perm 改到的是本次激活那个会话（m33779 真机 bug），且权限只对这一次激活有效', async () => {
@@ -3576,6 +3754,58 @@ await checkAsync('onebot_memory_audit 能执行', async () => {
     }
   });
 
+  await checkAsync('getAll(agent)：只读当前根，插件工具和 keepTools 放行；查询失败恢复限制，PTC 不遮入口', async () => {
+    assert.deepEqual(resolveConfig({ tts: { provider: 'plugin' } }).tts.pluginTools, []);
+    assert.deepEqual(resolveConfig({ tts: { plugin: { tool: 'custom_voice, a_tts' } } }).tts.pluginTools, ['custom_voice', 'a_tts']);
+    const { ctx, recorded: rec } = makeCtx({ newRegistry: true });
+    const subject = apply(ctx, {
+      persist: false, upstreamUrl: '', upstreamSelfId: '30001000', downstreamTargets: '[]',
+      agent: { mode: 'assist', privates: '["10001"]', keepTools: 'custom_lookup' },
+      imageGen: { engine: 'plugin' }, tts: { provider: 'plugin' }, memes: { engine: 'plugin' },
+    });
+    const key = 'private:10001';
+    try {
+      await sleep(30);
+      const allowed = ['generate_image', 'voice_tts', 'sticker_search', 'custom_lookup', 'onebot_reply'];
+      rec.agentToolSchemas = [...allowed, 'hidden_tool'].map((name) => ({ name, description: `说明 ${name}` }));
+      await subject.mind.ensureAgent(key);
+      const images = rec.contexts.find((s) => s.name === 'onebot-hub:imagegen').text;
+      const guidance = rec.agentSections.find((s) => s.name === 'plugin:dsh-onebot-hub').text;
+      assert.match(images(), /generate_image/);
+      assert.match(guidance(), /sticker_search/);
+      assert.deepEqual(subject.config.memes.pluginTool, [], '不把会话发现的工具写成全局配置');
+      assert.deepEqual(rec.agentRestricts.at(-1)?.deny, ['hidden_tool']);
+      const tool = rec.agentTools.find((t) => t.name === 'onebot_tools');
+      const run = async (args) => JSON.parse(await tool.execute(args));
+      assert.deepEqual((await run({})).allowed, allowed);
+      const listed = await run({ list: true });
+      assert.deepEqual(listed.allowed, allowed);
+      assert.deepEqual(listed.canEnable, ['hidden_tool：说明 hidden_tool']);
+      assert.ok((await run({ enable: 'hidden_tool' })).allowed.includes('hidden_tool'));
+      assert.equal((await run({ slim: true })).restricted, true);
+      rec.registryError = 'TOOL_REGISTRY_UNAVAILABLE';
+      const before = rec.agentRestricts.length;
+      assert.match((await run({})).error, /TOOL_REGISTRY_UNAVAILABLE/);
+      assert.equal(rec.agentRestricts.length, before + 1);
+      assert.deepEqual(rec.agentRestricts.at(-1).deny, ['hidden_tool']);
+      rec.registryError = '';
+      rec.agentToolSchemas.push({ name: 'late', own: true }, { name: 'new_sticker' });
+      assert.match(guidance(), /new_sticker/);
+      const slim = await run({ slim: true });
+      assert.ok(slim.allowed.includes('late') && !slim.canEnable.includes('late'), '预设自带工具仍可见');
+      assert.ok((await run({ all: true })).allowed.includes('late'));
+      rec.agentToolSchemas = [{ name: 'run_code' }];
+      const ptc = await run({ slim: true });
+      assert.deepEqual(ptc.allowed, ['run_code']);
+      assert.equal(ptc.restricted, false);
+      assert.match(ptc.note, /run_code/);
+      assert.match(images(), /run_code/);
+      assert.match(guidance(), /run_code/);
+    } finally {
+      for (const { dispose } of rec.effects.reverse()) dispose?.();
+    }
+  });
+
   // ---- imageGen engine=plugin：hub 不自己生图，第三方工具进白名单 + post-execute 落地/描述 ----
   const pgMake = makeCtx({
     toolsSchemas: [
@@ -3672,8 +3902,8 @@ await checkAsync('onebot_memory_audit 能执行', async () => {
       assert.equal(r.woke, true, `要真的唤醒一次：${r.reason}`);
       const section = pgMake.recorded.contexts.find((s) => s?.name === 'onebot-hub:imagegen');
       assert.ok(section, 'setup 要挂 onebot-hub:imagegen 引导段');
-      assert.match(String(section.text), /generate_image/, '引导段要点名第三方工具');
-      assert.match(String(section.text), /onebot_reply/, '引导段要教 onebot_reply 发图');
+      assert.match(section.text(), /generate_image/, '引导段要点名第三方工具');
+      assert.match(section.text(), /onebot_reply/, '引导段要教 onebot_reply 发图');
       const denyFilter = pgMake.recorded.agentRestricts.at(-1);
       assert.ok(denyFilter && Array.isArray(denyFilter.deny), 'setup 要真的应用遮罩名单');
       assert.ok(denyFilter.deny.includes('task_board_create') && denyFilter.deny.includes('subagent'), '第三方大件要被遮');
@@ -3711,7 +3941,7 @@ await checkAsync('onebot_memory_audit 能执行', async () => {
       const tools = probeHub(pgHub, { sessionKey: 'private:10001' }).agentTools;
       const def = tools.find((t) => t.name === 'onebot_tools');
       assert.ok(def, 'onebot_tools 要注册');
-      // list：可见/被遮分两面报告；第三方生图走 pluginImageTools 不被遮。list:true 时 allowed 换成 canEnable 描述行。
+      // list：可见/被遮分两面报告；list:true 时 canEnable 附带描述。
       const listed = JSON.parse(await def.execute({ list: true }));
       assert.equal(listed.restricted, true, `默认应挂遮罩；响应=${JSON.stringify(listed)}`);
       assert.ok(listed.canEnable.some((s) => s.startsWith('task_board_create')) && listed.canEnable.some((s) => s.startsWith('subagent')), '第三方大件进 canEnable');

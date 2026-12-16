@@ -712,7 +712,7 @@ await check('凭据被宿主脱敏删掉后自己补行：不然"没地方填 ke
 
 // 设置页的模型两行（m024193）：`agent.defaultModel` / `defaultVisionModel` 从 DSH 的
 // 模型清单里下拉选，`defaultReasoningEffort` / `defaultVisionReasoningEffort` 只在**配对模型
-// 自己声明了档位**时才是下拉——没声明就该退回文本框并说明原因，而不是编一排假档位。
+// 自己声明了档位**时才是下拉——已确认没档位与查不到清单要区分。
 const MODEL_CATALOG = {
   ok: true,
   providers: [
@@ -726,7 +726,7 @@ const MODEL_CATALOG = {
 };
 const EFFORTS = {
   // 路由按 `?provider=&model=` 两个独立参数回话，key 就是 model id。
-  'm-reason': { ok: true, providers: [], models: [], efforts: [{ id: 'low', name: '低' }, { id: 'high', name: '高' }], defaultEffort: 'low', note: '' },
+  'm-reason': { ok: true, providers: [], models: [], efforts: [{ id: 'low', name: '低' }, { id: 'high', name: '高', description: '适合复杂任务' }], defaultEffort: 'low', note: '' },
   'm-plain': { ok: true, providers: [], models: [], efforts: [], defaultEffort: '', note: '该模型没有声明思考强度（只能留空）' },
 };
 const catalogFetch = async (url) => {
@@ -767,21 +767,23 @@ await check('模型两行从 DSH 清单出下拉；档位只列配对模型声�
   controls.get('agent.defaultModel').props.onChange({ target: { value: 'prov-a/m-reason' } });
   const effort = controlsFor(await next()).get('agent.defaultReasoningEffort');
   assert.equal(effort.type, 'select', '配对模型声明了档位就该是下拉');
-  // 只列它自己声明的档位 + 留空；末尾同样是手写口子（模型目录没写全时还能填 id）。
-  assert.deepEqual(optionValues(effort), ['', 'low', 'high', '__custom__'], '只列它自己声明的档位 + 留空 + 手写');
+  assert.deepEqual(optionValues(effort), ['', 'low', 'high'], '只列真实支持的档位和默认，不引导填写宿主会拒绝的值');
   assert.deepEqual(optionLabels(effort).slice(1, 3), ['低', '高'], '档位显示宿主给的人话名字，不是裸 id');
   assert.equal(effort.props.value, '', '还没选过档位：先显示留空（=跟宿主默认）');
+  assert.match(optionLabels(effort)[0], /模型默认.*低/);
+  effort.props.onChange({ target: { value: 'high' } });
+  assert.match(hintFor(app.render(), 'agent.defaultReasoningEffort'), /high.*适合复杂任务/);
 
-  // 选一个没声明档位的模型 → 退回文本框 + 说明原因，不是空下拉也不是编档位。
+  // 模型没声明档位 → 显示旧值并引导清空，不再允许保存旧档。
   controlsFor(app.render()).get('agent.defaultModel').props.onChange({ target: { value: 'prov-a/m-plain' } });
   const back = controlsFor(await next());
-  assert.equal(back.get('agent.defaultReasoningEffort').type, 'input', '没声明档位的模型该退回文本框');
-  const note = hintFor(app.render(), 'agent.defaultReasoningEffort');
-  assert.ok(note.includes('思考档位'), `要说明为什么没有下拉：${note}`);
-  assert.ok(note.includes('m-plain'), `说明里要点名是哪个模型：${note}`);
-
-  // 下拉选完 → 保存写回的 op 就是 provider/model 一整串 + 档位。
-  controlsFor(app.render()).get('agent.defaultReasoningEffort').props.onChange({ target: { value: 'high' } });
+  assert.equal(back.get('agent.defaultReasoningEffort').props.disabled, true);
+  assert.equal(back.get('agent.defaultReasoningEffort').props.value, 'high', '原值保留到确认，不静默改掉');
+  assert.match(hintFor(app.render(), 'agent.defaultReasoningEffort'), /m-plain.*未声明.*high/);
+  buttonsOf(app.render()).find((b) => textOf(b).startsWith('保存')).props.onClick();
+  assert.equal(app.mutations.length, 0, '不能存下已知不兼容的组合');
+  buttonsOf(app.render()).find((b) => textOf(b) === '使用默认档').props.onClick();
+  assert.match(hintFor(app.render(), 'agent.defaultReasoningEffort'), /m-plain.*思考档位/);
   const save = buttonsOf(app.render()).find((button) => textOf(button).startsWith('保存'));
   save.props.onClick();
   await new Promise((resolve) => setImmediate(resolve));
@@ -790,10 +792,63 @@ await check('模型两行从 DSH 清单出下拉；档位只列配对模型声�
     return acc;
   }, {});
   assert.equal(ops['agent.defaultModel'], 'prov-a/m-plain');
-  assert.equal(ops['agent.defaultReasoningEffort'], 'high');
+  assert.equal(ops['agent.defaultReasoningEffort'], '');
 
   const reports = app.reports().map((row) => row.kind);
   assert.ok(!reports.includes('render'), `渲染不该出错：${JSON.stringify(app.reports())}`);
+});
+
+await check('跟随系统时也能直接选择强度：聊天和识图独立，搜索成对出现，写回不固定模型', async () => {
+  const catalog = { ...MODEL_CATALOG, defaultSelection: { provider: 'prov-a', model: 'm-reason', reasoningEffort: 'high' } };
+  const app = boot(MODEL_VALUE, { fetchImpl: async (url) => String(url).endsWith('/llm-models')
+    ? { ok: true, json: async () => catalog } : catalogFetch(url) });
+  await app.settle();
+  await app.settle();
+  await new Promise((r) => setImmediate(r));
+  const tree = app.render();
+  const controls = controlsFor(tree);
+  assert.deepEqual([...controls.keys()].filter((k) => k.startsWith('agent.default')), [
+    'agent.defaultModel', 'agent.defaultReasoningEffort', 'agent.defaultVisionModel', 'agent.defaultVisionReasoningEffort',
+  ]);
+  assert.match(optionLabels(controls.get('agent.defaultModel'))[0], /prov-a\/m-reason/);
+  assert.match(optionLabels(controls.get('agent.defaultReasoningEffort'))[0], /跟随 DSH.*高/);
+  assert.match(optionLabels(controls.get('agent.defaultVisionReasoningEffort'))[0], /模型默认.*低/);
+  controls.get('agent.defaultReasoningEffort').props.onChange({ target: { value: 'low' } });
+  controls.get('agent.defaultVisionReasoningEffort').props.onChange({ target: { value: 'high' } });
+  inList(tree, (n) => n.type === 'input' && n.props.type === 'search')[0].props.onChange({ target: { value: '聊天思考强度' } });
+  const filtered = controlsFor(app.render());
+  assert.ok(filtered.has('agent.defaultModel') && filtered.has('agent.defaultReasoningEffort'));
+  assert.ok(!filtered.has('agent.defaultVisionModel'));
+  buttonsOf(app.render()).find((b) => textOf(b).startsWith('保存')).props.onClick();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(Object.fromEntries(app.mutations.flat().map((op) => [op.path.join('.'), op.value])), {
+    'agent.defaultReasoningEffort': 'low', 'agent.defaultVisionReasoningEffort': 'high',
+  });
+});
+
+await check('档位查询保留模型名中的斜杠；查询失败可以原地重试，保留旧档直到用户换档', async () => {
+  const route = 'prov-a/team/model';
+  const appValue = { ...MODEL_VALUE, agent: { ...MODEL_VALUE.agent, defaultModel: route, defaultReasoningEffort: 'old' } };
+  let retry = false;
+  const requests = [];
+  const app = boot(appValue, { fetchImpl: async (url) => {
+    const args = new URL(url, 'http://localhost').searchParams;
+    if (!args.has('model')) return catalogFetch(url);
+    requests.push([args.get('provider'), args.get('model')]);
+    return { ok: true, json: async () => retry ? EFFORTS['m-reason'] : { ok: false, note: '暂不可用' } };
+  } });
+  const update = async () => { await app.settle(); await new Promise((r) => setImmediate(r)); return app.render(); };
+  const failed = await update();
+  assert.match(hintFor(failed, 'agent.defaultReasoningEffort'), /暂不可用/);
+  retry = true;
+  buttonsOf(failed).find((b) => textOf(b) === '重试档位').props.onClick();
+  const tree = await update();
+  assert.ok(requests.length >= 2 && requests.every(([p, m]) => p === 'prov-a' && m === 'team/model'));
+  const effort = controlsFor(tree).get('agent.defaultReasoningEffort');
+  assert.equal(effort.props.value, 'old', '不在选项里的值不能伪装成默认');
+  assert.ok(optionValues(effort).includes('low'));
+  effort.props.onChange({ target: { value: 'low' } });
+  assert.doesNotMatch(hintFor(app.render(), 'agent.defaultReasoningEffort'), /未声明/);
 });
 
 /** 人设库（`m23678`）：设置页要有下拉选默认人设 + 选中那一条的 JSON 编辑窗口。 */
