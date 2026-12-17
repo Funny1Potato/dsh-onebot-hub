@@ -397,6 +397,12 @@ check(
       lonely.probeLinkId === null,
     snap,
   );
+  for (const downstream of [undefined, 'nonebot-a']) {
+    let refused = false;
+    try { lonely.sendMessageToDownstream({ downstream, onlyProbe: true, text: '禁止回退' }); }
+    catch (err) { refused = /没有探针链路/.test(err.message); }
+    check(`明确要探针不能回退真实链路 ${downstream}`, refused);
+  }
   const fallbackInjected = lonely.sendMessageToDownstream({ message_type: 'group', group_id: 55555, text: 'hi' });
   check(
     'L10 回退之后的注入走那条普通链路（不报错、也不假装用了探针链路）',
@@ -409,6 +415,11 @@ check(
   lonely.stop();
 }
 
+const realOnly = hub.sendMessageToDownstream({ allowRealLink: true, text: '明确真实链路' });
+check('未点名下游时仍严格选择真实链路', realOnly.delivered && !realOnly.probeLink && !!realOnly.notIsolated, realOnly);
+hub.config.probe.capture = false;
+const uncaptured = hub.sendMessageToDownstream({ onlyProbe: true, text: '按策略回传' });
+check('关闭捕获时回执不承诺探针静默', !uncaptured.replyPolicy.probeCapture && uncaptured.replyPolicy.mode === 'relay', uncaptured);
 hub.stop();
 await a.close();
 await p.close();

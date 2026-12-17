@@ -1610,14 +1610,14 @@ async function scenarioAssistantText() {
 }
 
 async function scenarioAssistantTextSuppressed() {
-  // ① 括号旁白 = 明确不想说话；② 工具候选优先于文本兜底；③ 开关能关掉兜底
+  // ① 括号旁白 = 明确不想说话；② 工具已投递就不补发收尾；③ 开关能关掉兜底
   const run = async ({ text, toolReply, speak }) => {
     const { hub, sent } = makeHub();
     const policy = resolveAgentPolicy({ mode: 'assist', batchSize: 99, batchMs: 600000, speakAssistantText: speak });
     const ref = {};
     const { host } = makeFakeHost({
       script: async (agent) => {
-        if (toolReply) await agent.tools.get('onebot_reply').execute({ text: toolReply });
+        if (toolReply) ref.receipt = JSON.parse(await agent.tools.get('onebot_reply').execute({ text: toolReply }));
         ref.mind.noteSessionEvent('group:66666', assistantMessage(text));
       },
     });
@@ -1629,21 +1629,15 @@ async function scenarioAssistantTextSuppressed() {
       policy,
       pool,
       log: () => {},
-      setup: (agentCtx, { reply }) => {
-        agentCtx.tools.register({
-          name: 'onebot_reply',
-          async execute(args = {}) {
-            const c = reply.capture({ text: args.text, images: args.images ?? [], quote: args.quote_message_id });
-            return c ? `queued:${c.text}` : 'empty';
-          },
-        });
-      },
+      setup: (agentCtx, { reply, sessionKey }) => agentCtx.tools.register(makeReplyTool(reply, hub, () => {}, {
+        deliverNow: (batch, opts) => mind.deliver(sessionKey, batch, opts),
+      })),
     });
     ref.mind = mind;
     hub.hooks.onUpstreamEvent = (entry, info) => mind.observe(entry, info);
     hub.handleUpstreamEvent(groupMessage({ groupId: 66666, messageId: 50002, text: '灌水' }));
     await mind.flush('group:66666', { reason: 'test:suppress' });
-    return { sent, mind };
+    return { sent, mind, receipt: ref.receipt };
   };
 
   const paren = await run({ text: '（不回复）' });
@@ -1653,11 +1647,18 @@ async function scenarioAssistantTextSuppressed() {
     assert.equal(paren.mind.stats.lastTurn.diag.assistantText, '（不回复）');
   });
 
-  const both = await run({ text: '文本版', toolReply: '工具版' });
-  check('工具候选优先：模型调了 onebot_reply 就用它的版本', () => {
+  const both = await run({ text: '文本版', toolReply: '工具版', speak: true });
+  check('工具已发：即使打开普通文本兜底，也不再发一次或补发收尾旁白', () => {
+    assert.deepEqual(both.receipt.sentMessageIds, ['1001']);
     assert.equal(both.sent.length, 1);
     assert.equal(both.sent[0].params.message[0].data.text, '工具版');
     assert.equal(both.mind.stats.lastTurn.spokeFrom, 'tool');
+  });
+
+  const silent = await run({ text: '内部草稿', toolReply: '（不接话）', speak: true });
+  check('工具明确沉默：即使没有 tool/call 事件，收尾也不能发出内部草稿', () => {
+    assert.equal(silent.receipt.status, 'skipped');
+    assert.equal(silent.sent.length, 0);
   });
 
   const off = await run({ text: '文本版', speak: false });
@@ -1831,6 +1832,7 @@ async function scenarioMultiMessageReply() {
     assert.equal(bad.mind.stats.lastTurn.sentCount, 1);
     assert.equal(bad.mind.stats.lastTurn.totalMessages, 4, '它本该发 4 条');
     assert.equal(bad.mind.stats.lastTurn.failedAt, 2);
+    assert.equal(bad.mind.stats.lastTurn.retcode, 1400, '不能拿第一条的成功码当失败码');
     assert.equal(bad.mind.stats.lastTurn.sent, true, '发出去一条就算这一轮说过话');
     const out = hubOut(bad, bad.sessionKey);
     assert.deepEqual(out.map((r) => r.decision), ['sent', 'failed']);
@@ -1852,7 +1854,7 @@ async function scenarioMultiMessageReply() {
 /**
  * 插话（m31311）：回合在飞时的新消息不再排队等下一轮，而是以【插话 N 条】直接递进
  * 正在进行的回合。脚本第一段卡住模拟"模型在跑"，插话到达后驱动器在步骤边界认领；
- * 收尾验证：结算只归主 flush、上一批在新 reply 调用时立即发出（m06083）、窗口不丢账。
+ * 收尾验证：每批即时投递，结算只归主 flush，窗口不丢账。
  */
 async function scenarioSteerInterject() {
   const { hub, sent } = makeHub();
@@ -1866,7 +1868,7 @@ async function scenarioSteerInterject() {
       ref.phase += 1;
       if (ref.phase === 1) {
         await gate; // 模拟长回合：第一批还没说完
-        await agent.tools.get('onebot_reply').execute({ text: '第一批的回复' });
+        ref.firstReceipt = JSON.parse(await agent.tools.get('onebot_reply').execute({ text: '第一批的回复' }));
       } else if (agent.lastInput?.kind === 'steer') {
         const body = (agent.lastInput.message?.content ?? []).map((p) => p.text ?? '').join('');
         assert.match(body, /【插话 1 条】/, `插话消息缺头：${body.slice(0, 80)}`);
@@ -1884,11 +1886,10 @@ async function scenarioSteerInterject() {
     pool,
     log: () => {},
     setup: (agentCtx, { reply, mind: mindRef, sessionKey }) => {
-      // 用**真**的 one_reply 工具（lib/index.js 的 makeReplyTool）：m06083 定案后"多次调用"
-      // 的冲正逻辑在工具层（新调用先把上一批立即发出），假工具测不到它。
+      // 真实工具在调用期间等待上游，收尾只统计，不投递。
       agentCtx.tools.register(
         makeReplyTool(reply, hub, () => {}, {
-          deliverNow: (candidate) => mindRef.deliver(sessionKey, candidate),
+          deliverNow: (candidate, opts) => mindRef.deliver(sessionKey, candidate, opts),
         }),
       );
     },
@@ -1913,7 +1914,7 @@ async function scenarioSteerInterject() {
   const flush2 = mind.flush('group:55555', { reason: 'test:steer' });
   await waitFor(() => mind.stats.steered === 1, '插话被受理');
 
-  check('插话：受理时首批候选还没发（新语义下要等下一次 reply 调用才冲正）', () => {
+  check('插话：受理时第一步还未调用 reply，不能提前发言', () => {
     assert.equal(sent.length, 0, `首批候选不该提前出站：${JSON.stringify(sent)}`);
     assert.equal(mind.stats.lastSteer?.count, 1);
     assert.equal(mind.stats.lastSteer?.reason, 'test:steer');
@@ -1921,14 +1922,16 @@ async function scenarioSteerInterject() {
   });
 
   gateResolve();
-  await waitFor(() => sent.length === 2, '首批冲正 + 回合末出站，共两次');
+  await waitFor(() => sent.length === 2, '首批和插话各一次');
   await flush2;
-  check('插话：同一回合收尾，上一批在新调用时立即发出（m06083）', () => {
+  check('插话：同一回合两次调用分别等确认，收尾只累计一次', () => {
+    assert.deepEqual(ref.firstReceipt.sentMessageIds, ['1001']);
+    assert.equal(mind.stats.lastTurn.sentCount, 2);
     assert.deepEqual(ref.inputs.map((i) => i.kind), ['turn', 'steer'], '驱动器应该在步骤边界认领插话，而不是等下一轮');
     assert.equal(sent.length, 2, `首批 + 插话回复都要出站：${JSON.stringify(sent)}`);
     const first = sent[0].params.message.map((p) => p.data?.text ?? '').join('');
     const second = sent[1].params.message.map((p) => p.data?.text ?? '').join('');
-    assert.match(first, /第一批的回复/, `第一批要被第二次调用冲正发出：${first}`);
+    assert.match(first, /第一批的回复/);
     assert.match(second, /插话收到/, `插话后的回复最后出站：${second}`);
     assert.equal(mind.stats.lastTurn?.spokeFrom, 'tool');
   });
@@ -1989,7 +1992,7 @@ async function scenarioMultiSteerInterject() {
     setup: (agentCtx, { reply, mind: mindRef, sessionKey }) => {
       agentCtx.tools.register(
         makeReplyTool(reply, hub, () => {}, {
-          deliverNow: (candidate) => mindRef.deliver(sessionKey, candidate),
+          deliverNow: (candidate, opts) => mindRef.deliver(sessionKey, candidate, opts),
         }),
       );
     },
@@ -2032,7 +2035,7 @@ async function scenarioMultiSteerInterject() {
   });
 
   gateResolve();
-  await waitFor(() => sent.length === 4, '首批冲正 + 三批插话回复，共四次出站');
+  await waitFor(() => sent.length === 4, '首批 + 三批插话回复，共四次出站');
   await Promise.all(steers);
   check('多批插话：三批按序在步骤边界认领，回复按序全部出站', () => {
     assert.deepEqual(ref.inputs.map((i) => i.kind), ['turn', 'steer', 'steer', 'steer'], '每一批都要被认领成一步');
@@ -4428,6 +4431,26 @@ async function scenarioVision() {
     assert.equal(hub.models.visionFor('group:66666'), null);
   });
   hub.models = null;
+
+  // 落地时已取得原图的附件号，识图压缩后仍要另存一份，缓存键则保持原图摘要。
+  const { encodePng } = await import('../lib/media/png.js');
+  const rgba = Buffer.from(Array.from({ length: 64 * 64 * 4 }, (_, i) => (i * i + (i >> 4)) & 255));
+  const large = encodePng({ width: 64, height: 64, rgba });
+  const oldCap = hub.media.maxBytes;
+  hub.media.maxBytes = 1024;
+  let smaller;
+  hub.vision.attach({ attachments: { async saveImage(input) {
+    smaller = input.data;
+    return { attachmentId: 'sha256:shrunk', mediaType: input.mediaType };
+  } } });
+  hub.handleUpstreamEvent(imageMessage(45, `data:image/png;base64,${large.toString('base64')}`));
+  await waitFor(() => hub.vision.stats.described === 3);
+  hub.media.maxBytes = oldCap;
+  check('看图·压缩后使用新附件，而不是原图', () => {
+    assert.ok(large.length > 1024 && smaller?.length < large.length);
+    assert.equal(streamArgs.at(-1).messages[0].content[1].attachment.attachmentId, 'sha256:shrunk');
+    assert.equal(hub.vision.cacheOf(hub.timeline.recent(1)[0].media[0].sha256)?.text, '一只橘猫趴在窗台上。');
+  });
 
   // segment 手段：内容段交给会话代理（模型得先声明收得了图）。
   hub.vision.mode = 'both';

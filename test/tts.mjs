@@ -82,6 +82,19 @@ t('没开 / 没配全：明确说缺什么，一个请求都不发', async () =>
   assert.equal(f.calls.length, 0);
 });
 
+t('并发发送期间不淘汰待发文件，最后一条回执才收回超额', async () => {
+  const dir = tmpDir();
+  try {
+    const tts = new Tts(base({storage:{dir}, cacheLimit:1}));
+    const first = tts.holdCache(), second = tts.holdCache();
+    const a = await tts.synth({text:'一'}), b = await tts.synth({text:'二'});
+    second(); second();
+    assert.ok(fs.existsSync(a.path) && fs.existsSync(b.path));
+    first();
+    assert.equal(fs.readdirSync(path.join(dir,'tts')).length,1);
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
 t('空文本与超长：先说清楚，不发请求（超长不偷偷截断）', async () => {
   const f = fakeFetch();
   const tts = new Tts(base({ fetchImpl: f, maxChars: 10 }));
@@ -432,6 +445,21 @@ t('超时：按 timeoutMs 断开并如实说明', async () => {
   const r = await tts.synth({ text: '你好' });
   assert.equal(r.ok, false);
   assert.match(r.error, /超时（30ms）/);
+});
+
+t('合成结果的 URL 下载与响应正文共享超时，未落盘不报成功', async () => {
+  const signals = [];
+  const tts = new Tts(base({ timeoutMs: 20, fetchImpl: async (_, { method, signal }) => {
+    signals.push(signal);
+    return method === 'POST'
+      ? { ok: true, headers: { get: () => 'application/json' }, json: async () => ({ url: 'https://cdn.test/a' }) }
+      : { ok: true, arrayBuffer: () => new Promise(() => {}) };
+  } }));
+  const r = await tts.synth({ text: '等音频正文', noCache: true });
+  assert.match(r.error, /超时/);
+  assert.equal(signals.length, 2);
+  assert.ok(signals[1].aborted && signals[1] === signals[0]);
+  assert.equal(tts.stats.ok, 0);
 });
 
 // ---- 与 onebot_reply 的接口 ---------------------------------------------------

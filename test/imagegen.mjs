@@ -359,6 +359,26 @@ t('generate：超时（fetch 永不 resolve）→ ok:false 且 error 含超时',
   assert.equal(gen.stats.failed, 1);
 });
 
+t('generate：响应头后卡住、下载卡住、迟到的正文都不能绕开超时', async () => {
+  for (const stage of ['json', 'download']) {
+    let finish;
+    const stalled = () => new Promise(resolve => { finish = resolve; });
+    const signals = [];
+    const { gen } = makeGen({ timeoutMs: 20, fetchImpl: async (url, { method, signal }) => {
+      signals.push(signal);
+      if (stage === 'json') return { ok: true, text: stalled };
+      return method === 'GET' ? { ok: true, arrayBuffer: stalled } : jsonResponse({ data: [{ url: 'https://cdn.test/img' }] });
+    } });
+    assert.match((await gen.generate({ prompt: 'x' })).error, /超时/);
+    assert.ok(signals.every(s => s.aborted && s === signals[0]));
+    finish(stage === 'json' ? JSON.stringify({ data: [{ url: 'https://cdn.test/img' }] }) : SIGNATURE);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(signals.length, stage === 'json' ? 1 : 2);
+    assert.equal(gen.stats.ok, 0);
+    assert.equal(gen.stats.failed, 1);
+  }
+});
+
 t('generate：enabled:false 或缺 baseUrl 直接返回失败且一次请求都不发', async () => {
   let calls = 0;
   const fetchImpl = async () => {

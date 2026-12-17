@@ -15,6 +15,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { UpstreamListener, useWs } from '../lib/link.js';
+import { sendReceipt } from '../lib/send-receipt.js';
 
 const ws = await import('ws');
 useWs(ws);
@@ -85,6 +86,10 @@ impl.on('message', (raw) => {
   const frame = JSON.parse(String(raw));
   if (frame.action) {
     hubSideRequests.push(frame);
+    if (frame.action === 'send_msg') {
+      if (frame.params.message === 'disconnect') impl.close();
+      return; // 已收到请求，但没有送出回执。
+    }
     impl.send(JSON.stringify({ status: 'ok', retcode: 0, data: { nickname: 'LLBot' }, echo: frame.echo }));
   }
 });
@@ -116,10 +121,20 @@ await checkAsync('hub 发 action → 实现端回应 → promise 解出结果', 
   assert.equal(hubSideRequests[0].action, 'get_login_info');
 });
 
-await checkAsync('实现端断开 → 状态回落，重拨后恢复', async () => {
-  impl.close();
+await checkAsync('实现端收到消息但不回包：超时为未确认，不能报已发或自动重发', async () => {
+  const result = await listener.request('send_msg', { message: 'timeout' }, 100);
+  assert.equal(result.unconfirmed, true);
+  assert.equal(sendReceipt(result).status, 'unconfirmed');
+});
+
+await checkAsync('发送后断线为未确认，重拨后恢复', async () => {
+  const result = await listener.request('send_msg', { message: 'disconnect' });
+  assert.equal(result.retcode, 1201);
+  assert.equal(sendReceipt(result).status, 'unconfirmed');
+  assert.deepEqual(hubSideRequests.filter((x) => x.action === 'send_msg').map((x) => x.params.message), ['timeout', 'disconnect']);
   await delay(200);
   assert.equal(listener.isConnected, false);
+  assert.equal(sendReceipt(await listener.request('send_msg', { message: 'offline' })).status, 'failed');
   assert.equal(listener.status.connected, false);
   assert.ok(listener.status.reconnects >= 1);
 

@@ -149,8 +149,8 @@
     "vision"
   ],
   "guidance": {
-    "length": 3334,
-    "sha256": "f94c48a80f61086d81b033105b987cf5e9112bc1cc5385b0ea9d4056e0e5acd8"
+    "length": 3012,
+    "sha256": "09d04241fe8d766d06262c3ac7287ee3284ae16184846444c6f136623b4553e6"
   },
   "toolNames": [
     "onebot_admin",

@@ -1105,6 +1105,54 @@ await check('运维面板：会话键、权限预览、失败队列三块都在�
   assert.ok(/'暂停'/.test(clientText) && /'恢复'/.test(clientText), '任务台账要有暂停/恢复');
 });
 
+await check('运维：独立翻页、会话筛选与复位、时间本地化、导出错误不当成功', async () => {
+  const nextAt = '2027-01-15T22:35:40.000Z';
+  const scope = 'group:111';
+  const requests = [];
+  const app = boot(BASE_VALUE, { showAll: false, fetchImpl: async (url, init) => {
+    if (!url.startsWith('/onebot-hub/ops')) return { ok: false };
+    const body = JSON.parse(init.body || '{}');
+    const selected = body.scope || new URL(url, 'http://localhost').searchParams.get('scope') || '';
+    requests.push([body.op || 'get', selected]);
+    if (body.op === 'export') return { ok: false, status: 503 };
+    return { ok: true, json: async () => ({
+      ok: true, scope: selected, inventory: selected ? { ok: true } : null, sessions: [{ key: scope }],
+      tasks: Array.from({ length: selected ? 1 : 13 }, (_, i) => ({ id: `tsk_${i}`, title: `任务-${i}`, nextAt })),
+      failures: Array.from({ length: 24 }, (_, i) => ({ id: `f${i}`, text: `记录-${i}`, scope })),
+      result: body.op ? { ok: true } : null,
+    }) };
+  } });
+  await app.settle();
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  await tick();
+  buttonFor(app.render(), '运维').props.onClick();
+  const widget = label => findNode(app.render(), n => n.props['aria-label'] === label);
+  const text = () => treeText(app.render());
+  assert.ok(text().includes(new Date(nextAt).toLocaleString('zh-CN', { hour12: false })));
+  assert.doesNotMatch(text(), /任务-12|记录-23/);
+  widget('定时任务下一页').props.onClick();
+  for (let i = 0; i < 2; i++) widget('发送失败或未确认下一页').props.onClick();
+  assert.match(text(), /任务-12/);
+  assert.match(text(), /记录-23/);
+  assert.equal(widget('发送失败或未确认下一页').props.disabled, true);
+  widget('选择运维会话').props.onChange({ target: { value: scope } });
+  buttonFor(app.render(), '盘点').props.onClick();
+  await tick();
+  assert.match(text(), /定时任务（group:111 · 1 条）/);
+  assert.match(text(), /记录-0/);
+  buttonFor(app.render(), '重放').props.onClick();
+  await tick();
+  assert.deepEqual(requests.at(-1), ['replay', scope]);
+  buttonFor(app.render(), '导出').props.onClick();
+  await tick();
+  assert.match(text(), /运维通道返回 503/);
+  assert.doesNotMatch(text(), /操作完成/);
+  buttonFor(app.render(), '全部会话').props.onClick();
+  await tick();
+  assert.equal(widget('运维会话键').props.value, '');
+  assert.match(text(), /定时任务（全部会话 · 13 条）/);
+});
+
 await check('设置默认连接页，跨分类搜索，切换分类不丢草稿', async () => {
   const app = boot({ ...BASE_VALUE, upstreamType: 'onebot' }, { showAll: false });
   let tree = app.render();

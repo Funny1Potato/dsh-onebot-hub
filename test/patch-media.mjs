@@ -8,7 +8,7 @@
  *
  * 这里验的是：
  *   · append 的瞬间 `mediaRefs` 就是 null（复现 P9 的现场，别把这条当成"已经修好了"）
- *   · `patchMedia(id, ids)` 同时改**内存行**与**当天那份 jsonl**（落盘那份才是重启后还查得到的）
+ *   · `patchMedia(id, ids)` 更新内存并追加补丁，不改写日文件，重启以最后一次为准
  *   · 之后 `rawOf(id)` 能拿到回填后的 `mediaRefs` 与 `refs.media`
  *   · 不认识的 id / 关闭落盘（`dir:''`）都不抛
  *
@@ -21,7 +21,6 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { RecallStore } from '../lib/memory/recall.js';
-import { safeName } from '../lib/storage.js';
 
 const results = [];
 const check = async (name, fn) => {
@@ -57,15 +56,18 @@ await check('append 那一刻媒体还没落地：mediaRefs 就是 null（P9 的
   assert.equal(store.byMessage('m1')?.mediaRefs, null);
 });
 
-await check('patchMedia 回填内存行，且落盘那份 jsonl 也改了', () => {
+await check('patchMedia 原文不变、只追加；重启复原最后的引用，清理也删补丁', async () => {
+  const original = fs.readFileSync(store.stats.file, 'utf8');
+  store.patchMedia('t1', ['earlier']);
   assert.equal(store.patchMedia('t1', mediaIds), true);
   assert.deepEqual(store.byMessage('m1')?.mediaRefs, mediaIds);
-  const dayDir = path.join(dir, safeName(linkId));
-  const files = fs.readdirSync(dayDir).filter((f) => f.endsWith('.jsonl'));
-  assert.equal(files.length, 1, `当天应当只有一份 jsonl，实际 ${JSON.stringify(files)}`);
-  const row = JSON.parse(fs.readFileSync(path.join(dayDir, files[0]), 'utf8').trim());
-  assert.deepEqual(row.mediaRefs, mediaIds, '落盘那行的 mediaRefs 必须回填');
-  assert.deepEqual(row.refs.media, mediaIds, 'refs.media 与 mediaRefs 要一致');
+  assert.equal(fs.readFileSync(store.stats.file, 'utf8'), original);
+  const next = new RecallStore({ dir, linkId });
+  try {
+    const row = (await next.rawOf('t1')).raw;
+    assert.deepEqual(row.mediaRefs, mediaIds);
+    assert.deepEqual(row.refs.media, mediaIds);
+  } finally { next.close(); }
 });
 
 await check('之后 rawOf(id) 拿得到回填后的媒体引用', async () => {
@@ -86,7 +88,12 @@ await check('关闭落盘（dir:""）时只在内存里回填，不抛', () => {
   assert.equal(off.patchMedia('t1', mediaIds), false, '没有这行就什么都不做');
 });
 
+await check('按会话删除还会清掉媒体补丁', async () => {
+  assert.ok((await store.purgeSession(entry.sessionKey)).ok);
+  assert.equal(fs.readFileSync(store.stats.file.replace('.jsonl', '.media.jsonl'), 'utf8'), '');
+});
 try {
+  store.close();
   fs.rmSync(dir, { recursive: true, force: true });
 } catch {
   /* 临时目录清不掉不影响结论 */

@@ -92,7 +92,7 @@ const checkAsync = async (label, fn) => {
  * 假 agent 作用域上下文：`installModelSelection` 的真实要求只有真 DSH 能证明。
  * 传 `recorded` 时额外暴露 `on`/`effect`——用来验"会话作用域那条 session/event 订阅"。
  * `opts.failFirstRegister`（m11162）：让**第一次** register 故意抛错——setup 里那一次就是会话版
- * `onebot_reply`，用来复现"会话版挂不上"的场景（此时 `skipNames` 为空、直发版顶上）。
+ * `onebot_reply`，用来复现会话版挂不上、兼容入口顶上的场景。
  */
 function fakeAgentCtx(recorded, opts = {}) {
   let firstRegisterFailed = false;
@@ -419,7 +419,7 @@ function probeHub(who, opts = {}) {
   // 要验绑定语义的用例显式传 `sessionKey`（探针只负责收定义，绑定本身另有 smoke-core 用例守）。
   const probeKey = String(opts.sessionKey ?? '');
   try {
-    who.mind.setup?.(fakeAgentCtx(rec, opts), { reply: () => null, sessionKey: probeKey, agentKey: `agent:${probeKey}`, agent: { session } });
+    who.mind.setup?.(fakeAgentCtx(rec, opts), { reply: new ReplyBuffer(opts.limits), sessionKey: probeKey, agentKey: `agent:${probeKey}`, agent: { session } });
   } catch (err) {
     console.error(`[probe] 枢纽 setup 探针失败：${String(err?.message ?? err)}`);
   }
@@ -1555,6 +1555,9 @@ check('订阅 session/event：只把 hub 自己的会话记进账本', () => {
     data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '别人的会话' }] }, stream: [] },
   });
   assert.equal(hub.mind.feedOf('session-7'), null, '非 hub 会话不该进账本');
+  sub.handler({ id: 'onebot-hub:group%3A888.a123' }, { type: 'turn/end', seq: 3, data: {} });
+  assert.equal(hub.mind.feedOf('group:888')?.lastSeq, 3);
+  assert.equal(hub.mind.feedOf('group:888.a123'), null);
 });
 
 check('定时提醒按实际总机 id 接管，不认群会话与轮换前的旧 id', () => {
@@ -1710,33 +1713,159 @@ check('onebot_timeline / onebot_reply 形状', () => {
   assert.ok(replyTool.parameters.text, '缺 text 参数声明');
 });
 
-await checkAsync('onebot_reply（会话缓冲版）：新排队先把上一条立即发出，回执说实话（m06083）', async () => {
-  const flushed = [];
-  const tool = makeReplyTool(new ReplyBuffer(), { media: null, memes: { pathOf: () => null } }, () => {}, {
-    deliverNow: async (candidate) => {
-      flushed.push(candidate.text);
-      return { status: 'ok', sentCount: 1, total: 1, failedAt: null };
-    },
-  });
-  const desc = String(tool.description);
-  assert.ok(desc.includes('允许多次调用'), '工具说明要写明一轮可以多次调用（m06083）');
-  assert.ok(desc.includes('直接发出'), '工具说明要写明调用后会直接发出消息（m06083）');
-  // 第一次调用：只排队。
-  const r1 = await tool.execute({ text: '第一批' });
-  assert.equal(flushed.length, 0, '第一次调用没有上一批，不该触发投递');
-  assert.match(r1, /已排队回复/, `第一笔回执：${r1}`);
-  // 第二次调用：先把上一批冲正发出，再排队本批。
-  const r2 = await tool.execute({ text: '第二批' });
-  assert.deepEqual(flushed, ['第一批'], '上一批要经 deliverNow 立即发出');
-  assert.match(r2, /上一条回复已直接发出（1\/1 条）/, `冲正回执要说实话：${r2}`);
-  assert.match(r2, /已排队回复/, `本批照常排队：${r2}`);
-  // 失败路径：deliverNow 报 failed 时回执要带上第几条与 retcode。
-  const failTool = makeReplyTool(new ReplyBuffer(), { media: null, memes: { pathOf: () => null } }, () => {}, {
-    deliverNow: async () => ({ status: 'failed', sentCount: 0, total: 2, failedAt: 1, retcode: -1935986436 }),
-  });
-  await failTool.execute({ text: '甲' });
-  const r4 = await failTool.execute({ text: '乙' });
-  assert.match(r4, /发送中止（已发 0\/2 条）：retcode -1935986436/, `失败回执要如实：${r4}`);
+await checkAsync('onebot_reply：第一次调用就等本批回执；并行调用不抢跑、不串号', async () => {
+  const instance = apply(makeCtx().ctx, { persist: false, downstreamTargets: '[]' });
+  const sessionKey = 'group:55317';
+  const wire = [];
+  const first = Promise.withResolvers();
+  try {
+    instance.mind.beginTurn(sessionKey);
+    instance.callUpstream = async (action, params) => {
+      wire.push(params.message[0].data.text);
+      if (wire.length === 1) return first.promise;
+      return { status: 'ok', retcode: '0', data: { message_id: 'ROBOT1.0_original-id' } };
+    };
+    const tool = probeHub(instance, { sessionKey }).agentTools.find((t) => t.name === 'onebot_reply');
+    assert.match(tool.description, /允许多次调用/);
+    assert.match(tool.description, /等本次上游回执/);
+    assert.equal(tool.parameters.cancel_pending, undefined);
+    let settled = false;
+    const a = tool.execute({ text: '甲' }).then((raw) => { settled = true; return JSON.parse(raw); });
+    const b = tool.execute({ text: '乙' }).then(JSON.parse);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(wire, ['甲']);
+    assert.equal(settled, false, '上游没返回，工具不能提前报成功');
+    first.resolve({ status: 'ok', retcode: 0, data: { message_id: -101 } });
+    const [one, two] = await Promise.all([a, b]);
+    assert.deepEqual(one.sentMessageIds, ['-101']);
+    assert.deepEqual(two.sentMessageIds, ['ROBOT1.0_original-id']);
+    assert.deepEqual(wire, ['甲', '乙']);
+    for (const r of [one, two]) {
+      assert.equal(r.ok, true);
+      assert.equal(r.queued, false);
+      assert.equal(r.sent, 1);
+      assert.equal(r.messages[0].messageId, r.sentMessageIds[0]);
+    }
+  } finally { first.resolve(null); instance.stop(); }
+});
+
+await checkAsync('onebot_reply：中止只停后续消息，保留已到上游的回执，未开始的调用不能跨轮发送', async () => {
+  const instance = apply(makeCtx().ctx, { persist: false, downstreamTargets: '[]', agent: { replyGapMs: 0 } });
+  const sessionKey = 'group:55317';
+  const first = Promise.withResolvers();
+  const wire = [];
+  const ctrl = new AbortController();
+  try {
+    instance.mind.beginTurn(sessionKey);
+    const tool = probeHub(instance, { sessionKey }).agentTools.find((t) => t.name === 'onebot_reply');
+    instance.callUpstream = async (_action, params) => {
+      wire.push(params.message[0].data.text);
+      return first.promise;
+    };
+    const pending = tool.execute({ text: '已发\n\n不要再发' }, { signal: ctrl.signal });
+    const late = assert.rejects(tool.execute({ text: '排在后面的调用' }), /回合已结束/);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(wire, ['已发']);
+    ctrl.abort();
+    instance.mind.beginTurn(sessionKey);
+    first.resolve({ status: 'ok', retcode: 0, data: { message_id: 787 } });
+    const res = JSON.parse(await pending);
+    await late;
+    assert.deepEqual(res.sentMessageIds, ['787']);
+    assert.equal(res.failure.index, 2);
+    assert.match(res.head, /中止/);
+    await assert.rejects(tool.execute({ text: '已中止' }, { signal: ctrl.signal }), /未发送/);
+    assert.deepEqual(wire, ['已发']);
+  } finally { first.resolve(null); instance.stop(); }
+});
+
+await checkAsync('onebot_reply：两个入口都按本次真实回执计数，失败和未确认均不重复唤醒', async () => {
+  const sessionKey = 'group:55317';
+  for (const failFirstRegister of [false, true]) {
+    const instance = apply(makeCtx().ctx, { persist: false, downstreamTargets: '[]', agent: { replyGapMs: 0 } });
+    try {
+      const tool = probeHub(instance, { sessionKey, failFirstRegister }).agentTools.find((t) => t.name === 'onebot_reply');
+      assert.equal(Boolean(tool.parameters.group_id), failFirstRegister);
+      await assert.rejects(tool.execute({ group_id: '111', text: '越界' }), /只发当前会话/);
+      instance.mind.beginTurn(sessionKey);
+      const notConnected = JSON.parse(await tool.execute({ text: '没有上游' }));
+      assert.equal(notConnected.status, 'failed');
+      assert.equal(notConnected.sent, 0);
+      assert.match(notConnected.head, /未配置|未连接/);
+      let calls = 0;
+      instance.callUpstream = async () => ++calls === 1
+        ? { status: 'ok', retcode: 0, data: { message_id: 123 } }
+        : { status: 'ok', retcode: 1200, wording: '上游拒绝了这条', data: { message_id: 456 } };
+      const partial = JSON.parse(await tool.execute({ text: '第一条\n\n第二条\n\n第三条' }));
+      assert.equal(calls, 2);
+      assert.equal(partial.status, 'failed');
+      assert.equal(partial.retcode, 1200);
+      assert.deepEqual(partial.sentMessageIds, ['123']);
+      assert.equal(partial.failure.index, 2);
+      assert.equal(partial.failure.rest, 1);
+      assert.match(partial.head, /上游拒绝了这条/);
+      instance.callUpstream = async () => ({ status: 'ok', ok: false, retcode: 0, data: { message_id: 12 } });
+      const conflicting = JSON.parse(await tool.execute({ text: '状态冲突' }));
+      assert.equal(conflicting.ok, false);
+      assert.deepEqual(conflicting.sentMessageIds, []);
+      for (const response of [null, { status: 'async', retcode: 1 }, { status: 'ok', retcode: 0 },
+        { status: 'ok', retcode: 0, data: { message_id: 0 } }, { status: 'ok', data: { message_id: 11 } },
+        { status: 'failed', retcode: 1200, msg: '上游 action send_msg 超时' }, new Error('连接中断')]) {
+        instance.callUpstream = async () => { calls++; if (response instanceof Error) throw response; return response; };
+        const prior = calls;
+        const r = JSON.parse(await tool.execute({ text: '待确认\n\n不发送' }));
+        assert.equal(calls, prior + 1);
+        assert.deepEqual([r.ok, r.sent, r.status, r.failure.rest], [false, 0, 'unconfirmed', 1]);
+        assert.match(r.head, /不要重发/);
+        assert.equal(instance.timeline.bySession(sessionKey).at(-1).decision, 'unconfirmed');
+      }
+      assert.equal(instance.mind.stats.sent, 1);
+      assert.equal(instance.mind.stats.sendFailureNudges, 0);
+      assert.equal(instance.mind.pendingSendFailureNotice(sessionKey), null);
+      assert.ok(instance.failures.list().some((f) => f.status === 'unconfirmed'));
+      assert.doesNotMatch(instance.mind.snapshot(sessionKey).window, /待确认|第二条/);
+      assert.ok(!instance.cards.get(sessionKey)?.lines?.some((l) => /待确认|第二条/.test(l.text)));
+    } finally { instance.stop(); }
+  }
+});
+
+await checkAsync('投递按完整包发送，语音先限额再合成，表情只在确认后计数', async () => {
+  const sessionKey = 'group:55318';
+  const instance = apply(makeCtx().ctx, { persist: false, downstreamTargets: '[]', agent:{replyGapMs:0} });
+  try {
+    const tool = probeHub(instance, {sessionKey,limits:{maxImages:1}}).agentTools.find(t => t.name === 'onebot_reply');
+    const calls = [], synth = [], used = [], restored = [];
+    const nodes = Array.from({length:5},(_,i) => ({type:'node',data:{id:String(i+1)}}));
+    instance.config.memes.maxSend = 1;
+    instance.cross = { takePackage: () => nodes, restorePackage: id => restored.push(id) };
+    instance.memes = { get:id => ({id}), pathOf:id => `${id}.png`, noteUse:id => used.push(id) };
+    instance.tts = { synth:async ({text}) => { synth.push(text); return {ok:true,path:'test.mp3'}; } };
+    let accepted = true;
+    instance.callUpstream = async (action, params) => {
+      calls.push({action,params});
+      return {status:'ok',retcode:0,data:accepted ? {message_id:calls.length} : {}};
+    };
+    instance.mind.beginTurn(sessionKey);
+    const send = async args => JSON.parse(await tool.execute(args));
+    const pack = {type:'package',id:'pkg_abc'};
+    assert.equal((await send({parts:[pack],quote_message_id:'789'})).sent, 1);
+    assert.equal(calls[0].action,'send_group_forward_msg');
+    assert.deepEqual(calls[0].params.messages, nodes);
+    const tts = {type:'tts', text:'你好'};
+    const audio = await send({parts:[tts,tts]});
+    assert.match(String(audio.notes),/语音/);
+    assert.deepEqual(synth,['你好']);
+    const memes = await send({parts:[{type:'meme',id:'m1'},{type:'image',source:'m2'}]});
+    assert.match(String(memes.notes),/上限/);
+    assert.deepEqual(used,['m1']);
+    accepted = false;
+    const missing = await send({memes:['m2','m3']});
+    assert.doesNotMatch(String(missing.notes),/不存在/);
+    assert.deepEqual(used,['m1']);
+    await send({parts:['先说',pack,tts]});
+    assert.deepEqual(restored,['pkg_abc']);
+    assert.deepEqual(synth,['你好']);
+  } finally { instance.stop(); }
 });
 
 await checkAsync('撤回预演不扣次数；onebot_admin 与 onebot_call 共用撤回去重和上限', async () => {
@@ -1765,24 +1894,26 @@ await checkAsync('撤回预演不扣次数；onebot_admin 与 onebot_call 共用
   } finally { instance.stop?.(); }
 });
 
-await checkAsync('onebot_reply：沉默和取消都不冲刷待发队列，正常括号不被当成控制词', async () => {
+await checkAsync('onebot_reply：不保留待发尾巴，沉默和旧取消参数不会误发或撤回', async () => {
   const buffer = new ReplyBuffer();
   const sent = [];
-  const tool = makeReplyTool(buffer, {}, () => {}, { deliverNow: async (batch) => { sent.push(batch.text); return { status: 'ok', total: 1 }; } });
+  const tool = makeReplyTool(buffer, {}, () => {}, { deliverNow: async (batch) => {
+    sent.push(batch.text);
+    return { status: 'ok', total: 1, results: [{ index: 1, status: 'ok', messageId: String(sent.length) }] };
+  } });
   for (const args of [{ text: '（不接话）' }, { parts: [{ type: 'text', text: '（这条是 @ 共总的，不接话）' }] }]) {
     assert.equal(JSON.parse(await tool.execute(args)).queued, false);
   }
-  await tool.execute({ text: '要取消的草稿' });
-  assert.equal(JSON.parse(await tool.execute({ text: '（不接话）' })).queued, true);
-  assert.equal(buffer.candidate.text, '要取消的草稿');
+  await tool.execute({ text: '已经发了' });
+  assert.equal(JSON.parse(await tool.execute({ text: '（不接话）' })).sent, 0);
+  assert.equal(buffer.take(), null);
   await assert.rejects(() => tool.execute({ parts: [{ type: 'break' }] }), /全是空/);
-  assert.equal(buffer.candidate.text, '要取消的草稿');
-  assert.equal(JSON.parse(await tool.execute({ cancel_pending: true })).cancelled, true);
+  assert.equal(JSON.parse(await tool.execute({ cancel_pending: true })).sent, 0);
   assert.equal(buffer.active, false);
-  assert.deepEqual(sent, []);
+  assert.deepEqual(sent, ['已经发了']);
   await tool.execute({ text: '（笑）' });
   await tool.execute({ text: '下一批' });
-  assert.deepEqual(sent, ['（笑）']);
+  assert.deepEqual(sent, ['已经发了', '（笑）', '下一批']);
 });
 
 check('onebot_invoke 能在工具层指定说话人 user_id，并明说换账号可能换结果', () => {
@@ -2146,17 +2277,8 @@ async function runAsyncChecks() {
       `speakAssistantText 默认关，却还在教"文本直接发言"：${replySpec.text.slice(0, 80)}`,
     );
     assert.ok(replySpec.text.includes('onebot_reply'), '要说清发言只有 onebot_reply 这一个出口');
-    // 多次调用语义（m06083 定案 A）：新调用会把上一批立即发出去。这句在 guidance 段里
-    // 曾经一直写着旧语义"只有最后一次会发出去"——它等于告诉模型"前几批会蒸发"，
-    // 14:22 真机事故（分批发长报告，模型以为说完了就沉默）就是这句造成的。锁住两侧。
-    assert.ok(
-      !DEFAULT_GUIDANCE.includes('只有最后一次'),
-      `guidance 里还留着"只有最后一次会发出去"的旧覆盖语义：${DEFAULT_GUIDANCE.match(/^.*只有最后一次.*$/m)?.[0] ?? ''}`,
-    );
-    assert.ok(
-      /多调一次|多次调用的内容都会按顺序到达/.test(DEFAULT_GUIDANCE),
-      'guidance 要写清"多调几次，前几批都会按顺序到达"，否则模型不敢分批发',
-    );
+    assert.doesNotMatch(DEFAULT_GUIDANCE, /只有最后一次|上一批排队|cancel_pending/);
+    assert.match(DEFAULT_GUIDANCE, /多次调用 onebot_reply.*等待本批回执/);
     // 读上下文的判据（`m25796` 用户要求、`m25810` 定稿行文）：先滤掉自己发过的消息再看，
     // 滤掉之后群友之间还聊得通 → 那不是冲你来的。这是"别把别人的话题读成对自己的回应"的
     // 唯一锚点，掉了就等于没写（模型会退回"上一条是我发的，那下一条大概在回我"的默认读法）。
@@ -2242,6 +2364,21 @@ async function runAsyncChecks() {
     assert.equal(info.feedSubscribed, false, 'agentCtx 没有 on 时必须记 false，而不是假装订阅成功');
   });
 
+  await checkAsync('注入按真实 delivered 记一次活跃，失败不报成功，捕获关闭不承诺静默', async () => {
+    const original = hub.sendMessageToDownstream, note = hub.mind.noteExternal;
+    const active = [];
+    const t = probeHub(hub, { sessionKey: 'group:55555' }).agentTools.find(t => t.name === 'onebot_invoke');
+    try {
+      hub.mind.noteExternal = key => active.push(key);
+      hub.sendMessageToDownstream = ({ text }) => ({ delivered: text === 'ok', probeLink: {}, replyPolicy: { probeCapture: false, mode: 'relay' } });
+      assert.match(JSON.parse(await t.execute({ text: 'fail' })).head, /注入失败/);
+      assert.deepEqual(active, []);
+      assert.match(JSON.parse(await t.execute({ text: 'ok' })).head, /可能进群/);
+      assert.deepEqual(active, ['group:55555']);
+      await assert.rejects(t.execute({ text: 'ok', link: 'proeb' }), /link/);
+    } finally { hub.sendMessageToDownstream = original; hub.mind.noteExternal = note; }
+  });
+
   await checkAsync('onebot_hub_status 能执行', async () => {
     const value = JSON.parse(await toolOf('onebot_hub_status').execute({}));
     assert.ok(value.policy !== undefined, '缺 policy');
@@ -2304,6 +2441,43 @@ async function runAsyncChecks() {
     } finally {
       for (const { dispose } of rec.effects.reverse()) dispose?.();
     }
+  });
+
+  await checkAsync('更改宿主默认后，仅新会话、复位和未固定的识图跟随；聊天不会被中途切换', async () => {
+    let system = { provider: 'p', model: 'a', reasoningEffort: 'high' };
+    const streams = [];
+    const { ctx, recorded: rec } = makeCtx({
+      agentDefaultModel: { currentSelection: () => ({ ...system }) },
+      llm: { async *stream(input) { streams.push(input); yield { type: 'text-delta', text: '图片' }; } },
+    });
+    const subject = apply(ctx, {
+      persist: false, upstreamUrl: '', downstreamTargets: '[]', upstreamSelfId: '30001000',
+      agent: { mode: 'assist', privates: '["10001","10002"]' }, chatCommands: { superUsers: '["10001"]' },
+    });
+    const key = 'private:10001';
+    const send = async text => (await subject.chatCommands.handle({ event: { post_type: 'message', user_id: 10001 }, text, sessionKey: key })).reply;
+    const see = async () => {
+      await subject.vision.describeImage({ attachment: { attachmentId: 'sha256:ref' }, override: subject.models.visionFor(key) });
+      return streams.at(-1);
+    };
+    try {
+      await sleep(30);
+      await subject.mind.ensureAgent(key);
+      const before = system;
+      system = { provider: 'new', model: 'b', reasoningEffort: 'low' };
+      await subject.mind.ensureAgent('private:10002');
+      assert.deepEqual(rec.created.at(-1).agentOptions, system);
+      assert.deepEqual(subject.chatModelFor(key), before);
+      assert.equal((await see()).model, 'b');
+      assert.equal(streams.at(-1).reasoningEffort, undefined);
+      await send('/vmodel own/fixed');
+      system = { provider: 'third', model: 'c', reasoningEffort: 'max' };
+      assert.equal((await see()).model, 'fixed');
+      assert.match(await send('/vmodel default'), /third\/c/);
+      assert.equal((await see()).provider, 'third');
+      assert.match(await send('/model default'), /third\/c/);
+      assert.deepEqual(subject.chatModelFor(key), system);
+    } finally { for (const { dispose } of rec.effects.reverse()) dispose?.(); }
   });
 
   await checkAsync('模型命令选档：校验目标路由，覆盖休眠/活跃聊天与识图，切回恢复，复位不串会话', async () => {
@@ -2846,13 +3020,16 @@ await checkAsync('onebot_memory_audit 能执行', async () => {
     const isolated = apply(stub.ctx, { persist: false, upstreamUrl: '', downstreamTargets: '[]', agent: { mode: 'observer' } });
     const calls = [];
     try {
-      isolated.media = { find: (id) => (id === 'hub-media:abc123' ? { id, blob: 'D:\\fake\\blobs\\abc123.png', mediaType: 'image/png' } : null) };
+      const visibleRef = isolated.media.visibleRef.bind(isolated.media);
+      isolated.media = { visibleRef, find: id => id === 'hub-media:deadbeef' ? null : ({ id,
+        sessionKey: id === 'hub-media:abc123' ? 'group:55555' : 'private:55555',
+        blob: 'D:\\fake\\blobs\\abc123.png', mediaType: 'image/png' }) };
       isolated.upstream = {
         isConnected: true,
         stop() {},
         request: async (action, params) => {
           calls.push({ action, params });
-          return { status: 'ok', retcode: 0, data: null, echo: null };
+          return { status: 'ok', retcode: 0, data: { message_id: 100 + calls.length }, echo: null };
         },
       };
       const { agentTools } = probeHub(isolated, { failFirstRegister: true, sessionKey: 'group:55555' });
@@ -2876,7 +3053,9 @@ await checkAsync('onebot_memory_audit 能执行', async () => {
         () => t.execute({ text: 'x', images: ['hub-media:deadbeef'], group_id: '55555' }),
         /图片引用不可用：hub-media:deadbeef/,
       );
-      assert.equal(calls.length, 3, '报错的这一次不能真的发出去');
+      await assert.rejects(t.execute({ images: ['hub-media:hidden'] }), /图片引用不可用/);
+      await assert.rejects(t.execute({ parts: [{ type: 'record', source: 'hub-media:hidden' }] }), /语音引用不可用/);
+      assert.equal(calls.length, 3, '失效与私聊引用都不能发出去');
     } finally {
       isolated.stop?.();
     }
@@ -3381,6 +3560,9 @@ await checkAsync('onebot_memory_audit 能执行', async () => {
 
   await checkAsync('onebot_turns：喂一条触发再查，配对视窗与静默判定都在', async () => {
     const t = toolOf('onebot_turns');
+    const before = hub.mind.activeSessionKey;
+    hub.mind.activeSessionKey = 'group:55555';
+    try {
     hub.handleUpstreamEvent({
       post_type: 'message',
       message_type: 'group',
@@ -3401,9 +3583,25 @@ await checkAsync('onebot_memory_audit 能执行', async () => {
     assert.equal(r.turns[0].silent, true, '没人响应就是沉默回合');
     assert.equal(r.turns[0].latencyMs, null);
     assert.equal(hub.turns.list({ limit: 1 }).count, 1);
+    const secret = 'private-only-guard';
+    const secretKey = 'private:88888';
+    hub.turns.record({ direction: 'downstream-in', action: 'send_msg', sessionKey: secretKey, text: secret });
+    hub.turns.record({ direction: 'upstream-in', sessionKey: secretKey, text: secret });
+    hub.turns.record({ direction: 'downstream-in', action: 'send_msg', sessionKey: 'group:55555', text: 'group-public' });
+    hub.turns.record({ direction: 'downstream-in', action: 'send_msg', sessionKey: secretKey, text: secret });
+    const scoped = await t.execute({ withOutcomes: true });
+    assert.doesNotMatch(scoped, /private-only-guard/);
+    assert.equal(JSON.parse(scoped).turns[0].outcomes[0].text, 'group-public');
+    await assert.rejects(t.execute({ sessionKey: secretKey }), /读不了/);
+    const last = hub.mind.stats.lastTurn;
+    hub.mind.stats.lastTurn = { sessionKey: secretKey, diag: { toolResults: [secret] } };
+    try { assert.doesNotMatch(await toolOf('onebot_hub_status').execute({}), /private-only-guard/); }
+    finally { hub.mind.stats.lastTurn = last; }
     const reset = JSON.parse(await t.execute({ reset: true }));
     assert.equal(reset.reset, true);
     assert.equal(JSON.parse(await t.execute({})).count, 0);
+    assert.equal(hub.turns.list({ sessionKey: secretKey }).count, 1);
+    } finally { hub.mind.activeSessionKey = before; hub.turns.clear(); }
   });
 
   await checkAsync('onebot_capabilities：读空表不编造，agent 写回与删除都落在同一张表上', async () => {
@@ -3502,6 +3700,7 @@ await checkAsync('onebot_memory_audit 能执行', async () => {
 
     // 真发要显式 confirm；没给就什么都不发（这是这一条工具的立身之本）。
     const refused = JSON.parse(await t.execute({ text: '/roll 10', dryRun: false }));
+    assert.equal(refused.ok, false);
     assert.equal(refused.refused, true);
     assert.equal(refused.sent, false);
     assert.match(refused.note, /confirm/);
@@ -3644,7 +3843,7 @@ await checkAsync('onebot_memory_audit 能执行', async () => {
     igHub.media = {
       saveBytes: async (bytes, opts = {}) => {
         savedKinds.push(opts.kind);
-        return { id: 'hub-media:ig0001', kind: opts.kind, mediaType: opts.mediaType, bytes: bytes.length, attachmentId: 'att-1', attachment: { attachmentId: 'att-1' } };
+        return { id: 'hub-media:ig0001', blob: 'ig.png', kind: opts.kind, mediaType: opts.mediaType, bytes: bytes.length, attachmentId: 'att-1', attachment: { attachmentId: 'att-1' } };
       },
     };
     igHub.vision = {
@@ -3684,6 +3883,8 @@ await checkAsync('onebot_memory_audit 能执行', async () => {
       igHub.mind.beginTurn('group:55555');
       const value = JSON.parse(await igTool.execute({ prompt: '一只狗', session_key: 'group:55555' }));
       assert.equal(value.mode, 'direct');
+      assert.equal(value.ok, false, '没有消息号不算直发成功');
+      assert.equal(value.status, 'unconfirmed');
       assert.equal(sentCalls.length, 1, 'direct 模式要直发一次');
       assert.match(String(sentCalls[0]?.action), /group_msg|send_msg/);
       assert.equal(sentCalls[0]?.params?.group_id, '55555');
@@ -3724,7 +3925,7 @@ await checkAsync('onebot_memory_audit 能执行', async () => {
     }
   });
 
-  await checkAsync('imageGen 落地失败：agent 模式退回 direct-fallback 直发，不浪费画好的图', async () => {
+  await checkAsync('imageGen 落地失败或只有临时 ID：agent 模式绝不擅自发送', async () => {
     const igTool = igTools.find((t) => t.name === 'onebot_imagegen');
     const realMedia = igHub.media;
     igHub.media = {
@@ -3744,9 +3945,14 @@ await checkAsync('onebot_memory_audit 能执行', async () => {
       igHub.mind.activeSessionKey = 'private:10001';
       igHub.mind.beginTurn('private:10001');
       const value = JSON.parse(await igTool.execute({ prompt: '一只鸟', session_key: 'private:10001' }));
-      assert.equal(value.mode, 'direct-fallback', '落不了地就没法把图交到 agent 手里');
-      assert.equal(sentCalls.length, 1, 'fallback 要真的发出去');
-      assert.match(String(value.note), /direct/);
+      assert.equal(value.mode, 'agent');
+      assert.equal(value.ok, false);
+      assert.match(value.error, /没有发送/);
+      igHub.media.saveBytes = async () => ({id: 'hub-media:no-blob', blob: null});
+      igHub.mind.beginTurn('private:10001');
+      const temp = JSON.parse(await igTool.execute({prompt:'未持久化'}));
+      assert.equal(temp.hubMedia, null);
+      assert.equal(sentCalls.length, 0);
     } finally {
       igHub.media = realMedia;
       igHub.mind.turnSeq = savedTurn;
@@ -3832,7 +4038,7 @@ await checkAsync('onebot_memory_audit 能执行', async () => {
     const savedOwners = [];
     pgHub.mind.activeSessionKey = 'private:99999'; // 模拟另一会话正好开始一轮
     pgHub.media = {
-      saveBytes: async (bytes, opts = {}) => { savedOwners.push(opts.sessionKey); return { id: 'hub-media:pg0001', kind: opts.kind, attachment: { attachmentId: 'att-pg' } }; },
+      saveBytes: async (bytes, opts = {}) => { savedOwners.push(opts.sessionKey); return { id: 'hub-media:pg0001', blob: 'pg.png', kind: opts.kind, attachment: { attachmentId: 'att-pg' } }; },
     };
     pgHub.vision = {
       describeEnabled: true,

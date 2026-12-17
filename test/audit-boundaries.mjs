@@ -5,6 +5,7 @@ import path from 'node:path';
 import { resolveReadTarget } from '../lib/read-scope.js';
 import { JsonStore } from '../lib/storage.js';
 import { MediaStore } from '../lib/media.js';
+import { Hub } from '../lib/hub.js';
 import { FailureStore } from '../lib/ops/failures.js';
 import { Profiles } from '../lib/profile.js';
 import { Mind } from '../lib/mind.js';
@@ -92,6 +93,21 @@ test('媒体列表不借私聊首次出现的描述、来源或编号', async ()
     await restarted.ensureIndex();
     assert.equal(JSON.stringify(restarted.find(first.id)).includes('private:222'), false);
     assert.equal(JSON.stringify(restarted.find(first.id)).includes('secret.png'), false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('原文附带的媒体只显示本会话的元数据，重启后同图的最新私聊文件名不会串入群', async () => {
+  const dir = temp();
+  try {
+    const media = mediaIn(dir);
+    const ref = await media.resolve(image('public.png'), { sessionKey: 'group:111' });
+    const reused = await media.resolve(image('secret.png'), { sessionKey: 'private:222' });
+    assert.equal(reused.id, ref.id);
+    const hub = { media: mediaIn(dir), recall: { rawOf: async sessionKey => ({ ok: true, raw: { sessionKey, mediaRefs: [ref.id] } }) } };
+    const result = await Hub.prototype.rawFrameOf.call(hub, 'group:111');
+    assert.equal(result.media[0].name, 'public.png');
+    assert.doesNotMatch(JSON.stringify(result), /secret/);
+    assert.deepEqual((await Hub.prototype.rawFrameOf.call(hub, 'group:333')).media, []);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

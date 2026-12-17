@@ -11,7 +11,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { JsonStore } from '../lib/storage.js';
+import { JsonStore, JsonlLog } from '../lib/storage.js';
+import { TurnIndex } from '../lib/turns.js';
+import { Timeline } from '../lib/capture.js';
+import { cleanCopies } from '../lib/ops/history.js';
 import { RecallStore } from '../lib/memory/recall.js';
 import { MediaStore } from '../lib/media.js';
 import { MemoryStore } from '../lib/memory/store.js';
@@ -120,6 +123,7 @@ t('导出：一份包落在 exports/ 里，条数逐项对得上，且不写 bas
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.match(r.file, /exports[\\/]group_111-.*\.json$/, `导出路径：${r.file}`);
   assert.ok(fs.existsSync(r.file), '文件要真的在');
+  assert.equal(r.bytes, fs.statSync(r.file).size);
   const bundle = JSON.parse(fs.readFileSync(r.file, 'utf8'));
   assert.equal(bundle.scope, 'group:111');
   assert.equal(bundle.counts.recall, 2);
@@ -136,6 +140,47 @@ t('导出：一份包落在 exports/ 里，条数逐项对得上，且不写 bas
   assert.equal(JSON.stringify(bundle).includes(PNG.toString('base64').slice(0, 40)), false, '包里不该塞整张图的 base64');
   w.recall.close();
   fs.rmSync(w.dir, { recursive: true, force: true });
+});
+
+t('导出：无持久化、组装缺项、写入失败或没有文件均不报成功', async () => {
+  const run = (storage, extra) => new SessionData({ hub: { storage, ...extra } }).exportBundle('group:111');
+  assert.match((await run({ enabled: false })).error, /持久化/);
+  let writes = 0;
+  const failed = await run({ enabled: true, write() { writes++; } }, { recall: { rawIndex() { throw Error('broken'); } } });
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /recall/);
+  assert.equal(writes, 0);
+  for (const write of [() => false, () => { throw Error('EACCES'); }, () => true]) {
+    const result = await run({ enabled: true, write, path: () => '' });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /导出失败/);
+    assert.ok(!result.file);
+  }
+});
+
+t('按会话和保留期清理两份日记及内存，不碰其它会话', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-copies-'));
+  const link = 'up:test';
+  const now = Date.now();
+  const turns = new TurnIndex({ dir: path.join(dir,'turns'), linkId: link, now: () => now });
+  const timelineLog = new JsonlLog({ dir: path.join(dir,'timeline') });
+  const timeline = new Timeline();
+  const hub = { upstreamLinkId: link, timeline, turns, timelineLog };
+  try {
+    for (const [sessionKey, ts] of [['group:111', now - 5000], ['group:222', now - 4000], ['group:333', now]]) {
+      const row = { id: sessionKey, direction: 'upstream-in', kind: 'group_message', sessionKey, refs: {sessionKey}, ts };
+      timelineLog.append(link, row, ts);
+      timeline.record(row).ts = ts;
+      turns.record(row);
+    }
+    turns.record({ direction: 'hub-in', ts: now + turns.windowMs + 1 });
+    const scopes = () => [timelineLog.read(link).map(r => r.sessionKey), turns.logs.read(link).map(r => r.trigger.sessionKey),
+      timeline.recent().map(r => r.sessionKey), turns.list().turns.map(r => r.trigger.sessionKey).sort()];
+    assert.ok((await new SessionData({ hub }).purge('group:111', {confirm:'group:111'})).ok);
+    for (const view of scopes()) assert.deepEqual(view, ['group:222','group:333']);
+    assert.ok((await cleanCopies(hub,{cutoff:now - 2000})).ok);
+    for (const view of scopes()) assert.deepEqual(view, ['group:333']);
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
 
 t('清理：confirm 不对就不动手，且报错要说清怎么确认', async () => {
@@ -520,12 +565,34 @@ t('失败队列：卡片段整份留着就能重放，白名单外的字段让�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+t('重放保留合并转发的 messages，部分确认与完全失败分开记，重启后也不能重复发', async () => {
+  let saved;
+  const storage = { enabled: true, schedule: (_, take) => { saved = structuredClone(take()); }, read: () => saved };
+  const store = new FailureStore({ storage });
+  const segments = [1, 2, 3, 4, 5].map(n => ({ type: 'node', data: { uin: '101', name: '甲', content: [{ type: 'text', data: { text: String(n) } }] } }));
+  const req = { scope: 'group:1', action: 'send_group_forward_msg', params: { group_id: 1, messages: segments }, segments, status: 'failed' };
+  const forward = store.record(req);
+  const text = [{ type: 'text', data: { text: '已发一条' } }];
+  const split = { scope: 'group:1', action: 'send_msg', params: { group_id: 1, message: text }, segments: text, status: 'failed' };
+  const completeFailure = store.record(split);
+  const partial = store.record({ ...split, confirmedIds: ['101'] });
+  assert.notEqual(completeFailure.id, partial.id);
+  const restored = new FailureStore({ storage });
+  assert.deepEqual(restored.paramsFor(forward.id).params, req.params);
+  assert.match(restored.paramsFor(partial.id).error, /已有部分/);
+  assert.equal(restored.paramsFor(completeFailure.id).ok, true);
+  await restored.replay(completeFailure.id, async () => ({ ok: false, status: 'unconfirmed', partial: true, messageIds: ['102'] }));
+  const next = new FailureStore({ storage });
+  assert.equal(next.find(completeFailure.id).replayable, false);
+  assert.match(next.paramsFor(completeFailure.id).error, /已有部分/);
+});
+
 t('路由：失败队列能重放（成功就出队），也能只移除', async () => {
   const w = await makeWorld();
   const replayed = [];
   w.hub.callUpstream = async (action, params) => {
     replayed.push({ action, params });
-    return { status: 'ok' };
+    return { status: 'ok', retcode: 0, data: replayed.length === 1 ? {} : { message_id: 42 } };
   };
   w.hub.failures = new FailureStore({ storage: w.storage, log: () => {} });
   const rec = w.hub.failures.record({
@@ -559,9 +626,17 @@ t('路由：失败队列能重放（成功就出队），也能只移除', async
   });
   const got = await call('GET', '/onebot-hub/ops');
   assert.equal(got.body.failures.length, 1);
+  const [uncertain, duplicate] = await Promise.all([1,2].map(() => call('POST', '/onebot-hub/ops', { op: 'replay', id: rec.id })));
+  assert.match(duplicate.body.result.error, /正在重放/);
+  assert.equal(w.hub.failures.find(rec.id).status, 'unconfirmed');
+  assert.equal(uncertain.body.result.status, 'unconfirmed');
+  assert.equal(uncertain.body.result.ok, false);
+  assert.equal(w.hub.failures.size, 1, '缺消息号不能按重放成功出队');
+  assert.equal(replayed.length, 1);
   const done = await call('POST', '/onebot-hub/ops', { op: 'replay', id: rec.id });
   assert.equal(done.body.result.ok, true, JSON.stringify(done.body.result));
-  assert.equal(replayed.length, 1);
+  assert.equal(done.body.result.messageId, '42');
+  assert.equal(replayed.length, 2);
   assert.deepEqual(replayed[0].params.message, [{ type: 'text', data: { text: '重来一次' } }]);
   assert.equal(w.hub.failures.size, 0, '重放成功要出队');
 
@@ -638,7 +713,19 @@ t('路由：GET 给出权限预览与会话清单，POST 未知 op 直接拒', a
   assert.deepEqual(got.body.permissions.writeAllow, ['send_msg']);
   assert.equal(got.body.inventory.recall, 2);
   assert.equal(got.body.sessions.length >= 2, true, '会话清单要有群和私聊');
-  assert.equal(got.body.tasks.length, 2);
+  assert.deepEqual(got.body.tasks.map(t => t.id), ['tsk_a']);
+  assert.equal((await call('GET', '/onebot-hub/ops')).body.tasks.length, 2);
+  w.hub.failures = new FailureStore();
+  const first = w.hub.failures.record({ scope: 'group:111', text: '较早的记录', params: { group_id: 111 } });
+  for (let i = 0; i < 26; i++) w.hub.failures.record({ scope: 'private:222', text: String(i) });
+  const all = await call('GET', '/onebot-hub/ops');
+  assert.equal(all.body.failures.length, 27, '不能只取前 20 条');
+  const local = await call('GET', '/onebot-hub/ops?scope=group:111');
+  assert.deepEqual(local.body.failures.map(row => row.id), [first.id]);
+  assert.ok(!('params' in local.body.failures[0]));
+  const after = await call('POST', '/onebot-hub/ops', { op: 'forget_failure', scope: 'group:111', id: first.id });
+  assert.equal(after.body.scope, 'group:111');
+  assert.deepEqual(after.body.failures, []);
 
   const bad = await call('POST', '/onebot-hub/ops', { op: 'wipe' });
   assert.equal(bad.statusCode, 400);

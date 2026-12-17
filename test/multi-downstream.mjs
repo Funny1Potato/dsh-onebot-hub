@@ -89,6 +89,10 @@ upServer.on('connection', (ws) => {
         body.data = { message_id: id, real_id: id, raw_message: '上游原文' };
       } else if (frame.action === 'send_group_msg' && frame.params?.message === '只认出站编号') {
         body.data = { message_id: 785 };
+      } else if (frame.action === 'send_msg' && JSON.stringify(frame.params).includes('来自 HTTP API')) {
+        body.data = { message_id: 786 };
+      } else if (frame.action === 'send_msg' && frame.params.message === '冲突回执') {
+        body.retcode = 1200;
       }
       ws.send(JSON.stringify({ ...body, echo: frame.echo ?? null }));
     } catch {
@@ -449,9 +453,15 @@ const apiRes = await fetch(`${linkG.url}/send_msg`, {
 const apiJson = await apiRes.json();
 check('T7 http-api 的 action 走的是和 ws 下游同一条管线（回 JSON + 按策略转发上游）',
   apiRes.status === 200 &&
-    (apiJson.retcode === 0 || apiJson.status === 'ok') &&
+    apiJson.retcode === 0 && apiJson.status === 'ok' && apiJson.data?.message_id === 786 &&
     upActions.some((f) => f.action === 'send_msg' && JSON.stringify(f.params).includes('来自 HTTP API')),
   { status: apiRes.status, json: apiJson, actions: upActions.map((f) => f.action) });
+for (const message of ['冲突回执','缺少编号']) {
+  const res = await fetch(`${linkG.url}/send_msg`, {method:'POST', headers:{'content-type':'application/json',authorization:'Bearer apitok','x-self-id':'30009000'},
+    body: JSON.stringify({message_type:'group',group_id:55555,message})});
+  const result = await res.json();
+  check(`真实转发不拿虚拟成功掩盖${message}`, result.status === 'failed' && result.retcode !== 0 && !result.data?.message_id, result);
+}
 check('T8 http-api 的请求/拒绝计数进状态',
   (hub2.downstreamLinks.find((l) => l.id === 'G')?.requests ?? 0) >= 1 &&
     (hub2.downstreamLinks.find((l) => l.id === 'G')?.rejected ?? 0) >= 1,

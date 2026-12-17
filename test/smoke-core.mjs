@@ -2510,6 +2510,7 @@ t('TurnIndex：谁触发谁、新消息提前封口、挂不上的动作单列',
   });
   const outcome = (ts, linkId = 'down:1') => ({
     id: `o${ts}`,
+    sessionKey: 'group:55555',
     ts,
     direction: 'downstream-in',
     linkId,
@@ -3054,6 +3055,32 @@ t('成员名解析：@ 到没名字的人才问、问过就冷却、实现端不
 });
 
 // ---- 看图（M14-V，§23.6） ----
+t('看图：同图并发共用一次请求，错误终帧丢掉半截描述、不空回重试，失败后能重问', async () => {
+  const vision = new Vision({ mode: 'describe' });
+  let calls = 0, saves = 0;
+  vision.attach({
+    attachments: { async saveImage() { saves++; return { attachmentId: 'sha256:pic' }; } },
+    llm: { async *stream() {
+      calls++;
+      if (calls === 1) {
+        yield { type: 'text-delta', text: '半截回答' };
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'AUTH', message: '认证失败' } } };
+      } else if (calls === 2) yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED' } } };
+      else yield { type: 'text-delta', text: '橘猫' };
+    } },
+  });
+  const describe = () => vision.describeImage({ bytes: Buffer.from('photo') });
+  const failed = await Promise.all(Array.from({ length: 5 }, describe));
+  assert.ok(failed.every(r => !r.text && /AUTH.*认证失败/.test(r.error)));
+  assert.equal(calls, 1);
+  assert.equal(saves, 1);
+  assert.match((await describe()).error, /ABORTED/);
+  assert.equal(calls, 2);
+  assert.ok((await Promise.all(Array.from({ length: 5 }, describe))).every(r => r.text === '橘猫'));
+  assert.equal(calls, 3);
+  assert.equal((await describe()).cached, true);
+});
+
 t('看图：两种手段、按 sha256 缓存、看不见就降级不猜（M14-V/§23.6）', async () => {
   // 模式归一：认不出的取值不许"默认开着"，也不许把 true 当成乱码
   assert.equal(normalizeVisionMode('BOTH'), 'both');
@@ -3659,6 +3686,10 @@ t('发送失败的消息不算聊天记录：检索跳过、原文仍在、裁�
     text: '这句话没发出去',
     refs: { sessionKey: 'group:1' },
   });
+  const uncertain = timeline.record({
+    direction: 'hub-out', linkId: 'up:test', action: 'send_msg', decision: 'unconfirmed',
+    params: { message_type: 'group', group_id: 1 }, text: '这句话没有收到回执', refs: { sessionKey: 'group:1' },
+  });
   const sent = timeline.record({
     direction: 'hub-out',
     linkId: 'up:test',
@@ -3672,13 +3703,17 @@ t('发送失败的消息不算聊天记录：检索跳过、原文仍在、裁�
     const out = await recall.search({ query: '这句话', sessionKey: 'group:1' });
     assert.equal(out.items.some((i) => i.id === failed.id), false, 'failed 的不能搜出来');
     assert.equal(out.items.some((i) => i.id === sent.id), true, 'sent 的照常');
-    assert.equal(out.failedHidden, 1, '要报出跳过几条');
+    assert.equal(out.items.some((i) => i.id === uncertain.id), false);
+    assert.equal(recall.verdictOf(uncertain.id)?.decision, 'unconfirmed');
+    assert.equal(out.failedHidden, 2, '要报出跳过几条');
+    assert.match(out.notes.join(' '), /未确认/);
     assert.equal((await recall.rawOf(failed.id)).ok, true, '原文仍可取（排查用）');
     assert.equal(recall.verdictOf(failed.id)?.decision, 'failed');
     assert.equal(recall.verdictOf('t-nope'), null);
     // 窗口渲染同理：failed 的不渲染成"我：…"
     const win = renderWindow(timeline.bySession('group:1', 200), { selfId: 9 });
     assert.ok(!win.includes('这句话没发出去'), `窗口不该出现失败的话：${win}`);
+    assert.ok(!win.includes('这句话没有收到回执'));
     assert.ok(win.includes('这句话发出去了'));
     recall.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -3858,7 +3893,7 @@ t('发出去的图片/表情包在快照里留痕：占位符带上时间线编�
   // 图片单独成条、`text` 是空字符串，而会话卡与最近窗口都按"没文本就不渲染"过滤，
   // 于是模型下一轮完全不知道自己发过图（会重复发，或接不上"这张好看"）。
   const timeline = new Timeline({});
-  const hub = { config: {}, upstreamLinkId: 'up:test', callUpstream: async () => ({ status: 'ok', data: { message_id: 1 } }) };
+  const hub = { config: {}, upstreamLinkId: 'up:test', callUpstream: async () => ({ status: 'ok', retcode: 0, data: { message_id: 1 } }) };
   const mind = new Mind({ hub, timeline, log: () => {} });
 
   const imageOnly = composeReply({ images: ['D:/tmp/a.png'] });
@@ -3916,7 +3951,14 @@ t('跨会话转达：字条不说"已经发出去了"，包只能用一次且会
   const pkg = store.put({ segments: [{ type: 'text', data: { text: 'hi' } }], from: 'group:1', to: 'group:2' });
   assert.ok(pkg.id.startsWith('pkg_'));
   // 单次使用：第一次取到，第二次就没了。
-  assert.deepEqual(store.take(pkg.id), [{ type: 'text', data: { text: 'hi' } }]);
+  assert.equal(store.take(pkg.id, 'group:1'), null);
+  assert.equal(store.take(pkg.id), null);
+  const taken = store.take(pkg.id, 'group:2');
+  assert.deepEqual(taken, [{ type: 'text', data: { text: 'hi' } }]);
+  assert.equal(store.restore(pkg.id, taken, 'group:1'), false);
+  assert.equal(store.restore(pkg.id, taken, 'group:2'), true);
+  assert.equal(store.peek(pkg.id, 'group:2').expiresAt, pkg.expiresAt);
+  assert.equal(store.take(pkg.id, 'group:2'), taken);
   assert.equal(store.take(pkg.id), null, '包只能用一次');
   // 过期就取不到。
   const pkg2 = store.put({ segments: [{ type: 'text', data: { text: 'later' } }] });
@@ -4492,7 +4534,8 @@ t('跨会话转达：只能搬自己这个会话里看见的消息（时间线�
   // 自己会话里的消息：从本地时间线取，不用问上游，包里有原文。
   const own = await relay.relay({ from: 'group:222', to: 'group:444', note: 'x', refs: ['900001'], as: 'message' });
   assert.equal(own.ok, true, JSON.stringify(own));
-  const pkgSegments = relay.takePackage(own.packageId);
+  assert.equal(relay.takePackage(own.packageId, 'group:333'), null);
+  const pkgSegments = relay.takePackage(own.packageId, 'group:444');
   assert.deepEqual(pkgSegments?.map((s) => s.data?.text), ['群 222 里那句话'], '本地取到的原文要能搬过去');
 
   // 别的群的消息：不许搬，而且要直接说清"这不是你这个会话里的"。
@@ -4502,6 +4545,40 @@ t('跨会话转达：只能搬自己这个会话里看见的消息（时间线�
     (stolen.degraded ?? []).some((d) => /不在你现在的会话里/.test(d)),
     `跨会话搬别人的消息要被挡住：${JSON.stringify(stolen)}`,
   );
+});
+
+t('转达并发去重：失败只退本次票；未知归属不转发', async () => {
+  let calls = 0;
+  const relay = new CrossRelay({ hub: { callAction: async () => ({ retcode: 0, data: { message: [{ type: 'text', data: { text: '私聊' } }] } }) },
+    mind: { reawake: async () => ({ woke: ++calls > 1 }) }, config: { cross: { enabled: true, relayMaxPerWindow: 1 } } });
+  const args = { from: 'group:1', to: 'group:2', note: '说明', as: 'message' };
+  assert.equal((await relay.relay({ ...args, refs: ['404'] })).ok, false);
+  const send = () => relay.relay({ ...args, text: '同一句' });
+  const [first, dup] = await Promise.all([send(), send()]);
+  assert.equal(first.ok, false);
+  assert.match(dup.error, /重复/);
+  assert.equal((await send()).ok, true);
+  assert.equal(calls, 2);
+});
+
+t('跨会话转达：附言独立署名，五个原节点与附言只发一份聊天记录', async () => {
+  const relay = new CrossRelay({ hub: { upstreamAccount: '101', callAction: async ({ params }) => ({
+    retcode: 0, data: { group_id: 1, sender: { user_id: 202 }, message: [{ type: 'text', data: { text: params.message_id } }] },
+  }) }, mind: { reawake: async () => ({ woke: true }) }, config: { cross: { enabled: true } } });
+  const args = { from: 'group:1', to: 'group:2', as: 'forward', refs: ['1', '2', '3', '4', '5'], text: '附言' };
+  const result = await relay.relay(args);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const plan = composeReply({ parts: [{ type: 'package', id: result.packageId }], quote: '42', maxText: 1,
+    resolvePackage: id => relay.takePackage(id, 'group:2') });
+  assert.equal(plan.messages.length, 1);
+  const { action, params } = buildSendParams({ segments: plan.messages[0].segments, sessionKey: 'group:2' });
+  assert.equal(action, 'send_group_forward_msg');
+  assert.equal(describeParcel(params.messages), '1 条聊天记录（6 条消息）');
+  assert.ok(params.messages.every(s => s.type === 'node'));
+  assert.equal(params.messages[0].data.uin, '101');
+  assert.deepEqual(params.messages.map(s => s.data.content[0].data.text), ['附言', ...args.refs]);
+  const duplicate = await relay.relay({ ...args, refs: args.refs.map(id => ` ${id} `) });
+  assert.match(duplicate.error, /重复/);
 });
 
 t('跨会话转达：语音/视频/文件降级成一句说明，不静默丢', () => {

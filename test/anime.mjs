@@ -216,6 +216,12 @@ t('本地后端超时：fake fetch 永不 resolve 也能按 timeoutMs 中止', a
   assert.ok(az.stats.failed >= 1);
 });
 
+t('识别响应头已到但正文忽略取消，仍要按时失败', async () => {
+  const az = new AnimeRecognizer({ backend: 'anime-recognize', recognizeUrl: 'http://local.test', timeoutMs: 20,
+    fetchImpl: async () => ({ ok: true, status: 200, text: () => new Promise(() => {}) }) });
+  assert.match((await az.recognize({ bytes: IMG })).error, /超时/);
+});
+
 t('本地后端答了但没认出：渲染空串（置信度低的不显示结果，m30282），与故障区分', async () => {
   const fetchImpl = makeFetch(async () => jsonResponse({ characters: [], rating: 'sfw', people_count: 0 }));
   const az = new AnimeRecognizer({ backend: 'anime-recognize', recognizeUrl: 'http://local.test', fetchImpl });

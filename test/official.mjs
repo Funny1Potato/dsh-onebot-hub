@@ -665,12 +665,12 @@ t('makeWsFactory：没注入 ws 时报错，不静默降级', () => {
 // ---- 附件：先上传再发（官方不吃图文混排） ---------------------------------------
 
 /** 起一个连着假网关、并且已经收到过一条群消息的 upstream（被动凭据就位）。 */
-async function readyWithQuote(rawId = 'raw-1', groupOpenid = 'G-1') {
+async function readyWithQuote(rawId = 'raw-1', groupOpenid = 'G-1', sendGroup = () => json({ id: 'msg-1' })) {
   const fake = fakeFetch([
     ['getAppAccessToken', () => json({ access_token: 'tk-1', expires_in: '7200' })],
     ['/gateway', () => json({ url: 'wss://gw.example/ws' })],
     ['/files', () => json({ file_info: 'FILE-INFO-1', file_uuid: 'u-1', ttl: 3600 })],
-    ['/v2/groups/', () => json({ id: 'msg-1' })],
+    ['/v2/groups/', sendGroup],
     ['/v2/users/', () => json({ id: 'msg-2' })],
   ]);
   const events = [];
@@ -699,8 +699,42 @@ async function readyWithQuote(rawId = 'raw-1', groupOpenid = 'G-1') {
   return { up, fake, events };
 }
 
+t('消息 POST：缺 ID、仅受理或连接中断均不报成功，不改走主动重试', async () => {
+  const results = [json({}), json({ id: 'accepted' }, 202), new Error('timeout'),
+    json({ message: 'reply expired' }, 504), json({}, 408)];
+  const count = results.length;
+  const { up, fake, events } = await readyWithQuote('raw-check', 'G-check', () => {
+    const result = results.shift();
+    if (result instanceof Error) throw result;
+    return result;
+  });
+  try {
+    for (let i = 1; i <= count; i++) {
+      const result = await up.request('send_group_msg', {
+        group_id: events[0].group_id, message: [{ type: 'text', data: { text: '你好' } }],
+      });
+      assert.equal(result.status, 'failed');
+      assert.equal(result.unconfirmed, true);
+      assert.equal(fake.calls.filter((x) => x.url.endsWith('/messages')).length, i);
+    }
+  } finally { up.stop(); }
+});
+
+t('拆发中断时保留已经确认的编号，不把整批标为成功', async () => {
+  const answers = [json({ id: 'first' }), json({message:'拒绝'}, 400)];
+  const { up, events } = await readyWithQuote('raw-partial', 'G-partial', () => answers.shift());
+  try {
+    const result = await up.request('send_group_msg', { group_id: events[0].group_id,
+      message: [{type:'text',data:{text:'图'}},{type:'image',data:{url:'https://cdn.example/a.png'}}] });
+    assert.equal(result.status, 'failed');
+    assert.deepEqual(result.data.confirmed_ids, ['first']);
+    assert.equal(result.data.stopped_at, 2);
+  } finally { up.stop(); }
+});
+
 t('附件：先 POST /files 拿 file_info，再拆成"文本一条 + 图片一条"', async () => {
-  const { up, fake, events } = await readyWithQuote();
+  let seq = 0;
+  const { up, fake, events } = await readyWithQuote('raw-1', 'G-1', () => json({ code: '0', id: `out-${++seq}` }));
   const res = await up.request('send_group_msg', {
     group_id: events[0].group_id,
     message: [
@@ -712,6 +746,7 @@ t('附件：先 POST /files 拿 file_info，再拆成"文本一条 + 图片一�
   assert.equal(res.status, 'ok');
   assert.equal(res.data.media, 1);
   assert.equal(res.data.parts, 2);
+  assert.deepEqual(res.data.message_ids, ['out-1', 'out-2']);
 
   const upload = fake.calls.find((c) => c.url.includes('/files'));
   assert.ok(upload, '应该先上传');

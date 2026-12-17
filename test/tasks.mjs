@@ -15,6 +15,7 @@ const {
   targetAllowed,
   isTaskSession,
   scheduleReminderOf,
+  scheduleDeliveriesOf,
   scheduleRemindersOf,
   TASK_SESSION_KEY,
   MIN_EVERY_SECONDS,
@@ -243,7 +244,7 @@ asyncCheck('fire：只有总机会话能调；普通会话调会被告知用 cre
   assert.equal(store.list()[0].lastResult, '静默', '目标没说话时记"静默"，不记失败');
 });
 
-asyncCheck('fire：60 秒内重复触发返回 already（不报错，免得模型开始"想办法"）', async () => {
+asyncCheck('fire：旧宿主没有投递标识，短时间内重复触发返回 already', async () => {
   const { hub, calls, storage } = makeHub();
   const store = new TaskStore({ storage, hub });
   const t = await store.create({ title: 't', prompt: 'x', when: 'every:600', createdBy: 'group:833194406' });
@@ -333,11 +334,36 @@ asyncCheck('fire：目标叫不醒时记失败并如实返回（不假装成功�
   assert.match(store.list()[0].lastResult, /失败/);
 });
 
-asyncCheck('fire：目标那一轮还没结束时不干等（真机上挂 140 秒被宿主判 aborted）', async () => {
+asyncCheck('周期按投递身份去重，同一事件重放不重复，下一次提前到也不会丢，关闭不再唤醒', async () => {
+  const { hub, storage, calls } = makeHub();
+  const store = new TaskStore({ storage, hub });
+  await store.create({title:'起床', prompt:'p', when:'every:60', createdBy:'group:833194406'});
+  const task = store.list()[0];
+  const next = new Date(Date.now()+120000).toISOString();
+  hub.scheduleSvc.view = async () => ({status:'active',scheduledAt:next});
+  for (const delta of [0,59800,120000,0]) {
+    const data = { content: [{type:'text',text:'[SCHEDULE REMINDER BATCH]\nreminders_json: '+ JSON.stringify([
+      {schedule_id:task.scheduleId,occurrence_at:new Date(now+delta).toISOString()}])}] };
+    for (const type of ['agent/inbox/spliced','user/message']) {
+      const [delivery] = scheduleDeliveriesOf({type,data});
+      await store.fireBySchedule(delivery.scheduleId,delivery);
+    }
+  }
+  assert.equal(store.list()[0].nextAt,next);
+  assert.equal(store.list()[0].fireCount,3);
+  hub.config.agentTasks = {enabled:false};
+  assert.equal(store.acceptsScheduleSession(task.sessionId,task.scheduleId),false);
+  assert.equal((await store.run(task.id)).ok,false);
+  assert.equal((await store.fireBySchedule(task.scheduleId,{deliveryId:'new'})).ok,false);
+  assert.equal(calls.woke.length,3);
+});
+
+asyncCheck('fire：目标那一轮还没结束时不干等，排队与完成只记一次，按真实发送统计', async () => {
   const { hub, storage } = makeHub();
   // 模拟"目标会话正在对话中，reawake 排队等它落定"
-  hub.mind.reawake = () => new Promise((r) => setTimeout(() => r({ woke: true }), 60_000));
-  const store = new TaskStore({ storage, hub });
+  const wake = deferred();
+  hub.mind.reawake = () => wake.promise;
+  const store = new TaskStore({ storage, hub, wakeAsyncMs: 5 });
   const t = await store.create({ title: 't', prompt: 'x', when: 'every:600', createdBy: 'group:833194406' });
   const started = Date.now();
   const r = await store.fire(t.id, { caller: TASK_SESSION_KEY });
@@ -346,6 +372,13 @@ asyncCheck('fire：目标那一轮还没结束时不干等（真机上挂 140 �
   assert.equal(r.queued, true);
   assert.ok(spent < 20_000, `fire 不该干等，实际等了 ${spent}ms`);
   assert.match(store.list()[0].lastResult, /已投递/);
+  wake.resolve({woke:true,reply:'草稿',delivered:{status:'failed',sentCount:0}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.list()[0].fireCount,1);
+  assert.equal(store.list()[0].lastResult,'发送失败');
+  hub.mind.reawake = async () => ({woke:true,delivered:{status:'ok',sentCount:3}});
+  await store.run(t.id);
+  assert.equal(store.list()[0].lastResult,'说了 3 条');
 });
 
 asyncCheck('remove：本地记录与宿主排期一起删；宿主那边没有也算成功', async () => {
@@ -598,7 +631,7 @@ asyncCheck('排队中的一次性任务不被轮换重建（第三轮 T11）', a
   const { hub, storage, calls } = makeHub();
   // 叫醒一直不落地：这样 fire 会走"已投递，等那边空下来"的排队分支。
   hub.mind.reawake = () => new Promise(() => {});
-  const store = new TaskStore({ storage, hub, resetEvery: 1 });
+  const store = new TaskStore({ storage, hub, resetEvery: 1, wakeAsyncMs: 5 });
   const once = await store.create({ title: '排队那条', prompt: 'p', when: 'after:600', target: 'group:833194406', createdBy: 'group:833194406' });
   const createdBefore = calls.created.length;
   const out = await store.fire(once.id, {});
